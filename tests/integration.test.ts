@@ -388,6 +388,37 @@ describe("Pi runner + real Responses adapter", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
+	test("Codex compacts across an effort change without treating history as a request-only update", async () => {
+		const f = await fixture({ api: "openai-codex-responses", thinking: true });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			f.session.setThinkingLevel("high");
+			await f.session.prompt("B ".repeat(1000));
+			await f.session.prompt("C ".repeat(100));
+			const foreground = f.requests.at(-1)!.body;
+			const highUpdate = { type: "configuration_update", reasoning: { effort: "high" } };
+			expect(foreground.reasoning.effort).toBe("low");
+			expect(foreground.input.filter((item: any) => item.type === "configuration_update")).toEqual([highUpdate]);
+			expect(foreground.input.at(-1).role).toBe("user");
+
+			const result = await f.session.compact();
+			expect((result.details as any)?.version).toBe(3);
+			const native = f.requests.find(({ body }) => body.input?.some((item: any) => item.type === "compaction_trigger"))!;
+			expect(native.body.reasoning.effort).toBe("low");
+			expect(native.body.input).toContainEqual(highUpdate);
+			expect(JSON.stringify(native.body.input)).not.toContain("C C C");
+
+			f.session.setThinkingLevel("medium");
+			await f.session.prompt("D new");
+			const replay = f.requests.at(-1)!.body;
+			expect(replay.input).toContainEqual(checkpoint);
+			expect(replay.reasoning.effort).toBe("high");
+			expect(replay.input.at(-1)).toEqual({ type: "configuration_update", reasoning: { effort: "medium" } });
+			expect(JSON.stringify(replay.input)).toContain("C C C");
+			expect(JSON.stringify(replay.input)).toContain("D new");
+			expect(f.errors).toEqual([]);
+		} finally { await f.close(); }
+	});
 	test("repeated compaction covers previous native prefix plus newly summarized retained history", async () => {
 		const f = await fixture();
 		try {

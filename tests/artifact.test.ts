@@ -58,7 +58,10 @@ for (const [api, adapter] of [["openai-responses", direct], ["azure-openai-respo
 			expect(payload.input.find((item: any) => item.type === "custom_tool_call").id).toBeUndefined();
 			expect(payload.input.some((item: any) => item.type === "custom_tool_call_output")).toBe(true);
 			expect(JSON.stringify(payload.input)).not.toContain("private thought");
-			if (api !== "azure-openai-responses") expect(payload.input.at(-1)).toEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+			if (api === "openai-codex-responses") expect(payload.reasoning.effort).toBe(crossModel ? "high" : "low");
+			if (api === "openai-responses" || (api === "openai-codex-responses" && !crossModel)) {
+				expect(payload.input.at(-1)).toEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+			} else expect(payload.input.some((item: any) => item.type === "configuration_update")).toBe(false);
 			// A captured request reaches auth revalidation before compaction. If the
 			// bundled serializer rejected this host grammar, no snapshot would exist.
 			ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: "rotated-fixture" });

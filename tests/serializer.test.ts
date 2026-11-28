@@ -60,6 +60,7 @@ for (const [api, adapter] of [["openai-responses", direct], ["azure-openai-respo
 }
 
 for (const [api, provider, adapter] of [["openai-responses", "openai", direct], ["openai-codex-responses", "openai-codex", codex]] as const) test(`${api}: effort updates preserve exact history, prefix boundaries and the request-only suffix`, async () => {
+	const initialEffort = api === "openai-codex-responses";
 	const model = { api, provider, id: "fixture", baseUrl: "https://fixture.invalid/v1", input: ["text"], reasoning: true, compat: { supportsMidConvoEffort: true } } as Model<any>;
 	const context = normalizeContext({ systemPrompt: "policy", messages: [
 		{ role: "user", content: "A", timestamp: 1 },
@@ -68,9 +69,11 @@ for (const [api, provider, adapter] of [["openai-responses", "openai", direct], 
 	] });
 	let payload: any;
 	const apiKey = provider === "openai" ? "sk-fixture" : `a.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture-account" } })).toString("base64url")}.c`;
-	await (adapter as ProviderStreams).streamSimple(model, context, { apiKey, transport: "sse", reasoning: "high", onPayload(value) { payload = value; throw new Error("fixture-stop-before-network"); } }).result();
+	const onPayload = (value: unknown) => { payload = value; throw new Error("fixture-stop-before-network"); };
+	await (adapter as ProviderStreams).streamSimple(model, context, { apiKey, transport: "sse", reasoning: "high", onPayload }).result();
 	const update = (effort: string) => ({ type: "configuration_update", reasoning: { effort } });
-	expect(payload.input.filter((item: any) => item.type === "configuration_update")).toEqual([update("low"), update("high")]);
+	expect(payload.reasoning.effort).toBe(initialEffort ? "low" : "medium");
+	expect(payload.input.filter((item: any) => item.type === "configuration_update")).toEqual(initialEffort ? [update("high")] : [update("low"), update("high")]);
 	const snapshot = capturePreparedRequest(model, context, context, payload)!;
 	expect(snapshot).toBeDefined();
 	const prefix = normalizeContext({ messages: context.messages.slice(0, 3) });
@@ -79,11 +82,35 @@ for (const [api, provider, adapter] of [["openai-responses", "openai", direct], 
 	expect(summarySlot(model, snapshot, normalizeContext({ messages: context.messages.slice(0, 2) }))).toBe(1);
 	// Inferring the current effort from the prepared request must not trust arbitrary historical updates.
 	const changed = structuredClone(payload);
-	changed.input.find((item: any) => item.type === "configuration_update").reasoning.effort = "high";
+	if (initialEffort) changed.reasoning.effort = "high";
+	else changed.input.find((item: any) => item.type === "configuration_update").reasoning.effort = "high";
 	expect(capturePreparedRequest(model, context, context, changed)).toBeUndefined();
 	const extra = structuredClone(payload);
 	extra.input.at(-1).unexpected = true;
 	expect(capturePreparedRequest(model, context, context, extra)).toBeUndefined();
+	if (initialEffort) {
+		// Pi 1.6 used a fixed top-level effort and explicit history and tail.
+		const old = structuredClone(payload);
+		old.reasoning.effort = "medium";
+		old.input.splice(old.input.findIndex((item: any) => item.role === "assistant"), 0, update("low"));
+		const legacy = capturePreparedRequest(model, context, context, old)!;
+		expect(legacy.effortBaseline).toBeUndefined();
+		expect(selectCoveredPrefix(model, legacy, prefix)).toEqual(old.input.slice(1, -2));
+
+		await codex.streamSimple(model, context, { apiKey, transport: "sse", reasoning: "low", onPayload }).result();
+		expect(payload.reasoning.effort).toBe("low");
+		expect(payload.input.some((item: any) => item.type === "configuration_update")).toBe(false);
+		expect(capturePreparedRequest(model, context, context, payload)).toBeDefined();
+		const missingBaseline = structuredClone(payload);
+		delete missingBaseline.reasoning;
+		expect(capturePreparedRequest(model, context, context, missingBaseline)).toBeUndefined();
+
+		await codex.stream(model, context, { apiKey, transport: "sse", onPayload }).result();
+		expect(payload.reasoning.effort).toBe("none");
+		expect(payload.input.some((item: any) => item.type === "configuration_update")).toBe(false);
+		expect(capturePreparedRequest(model, context, context, payload)?.configurationUpdateEffort).toBeUndefined();
+		expect(capturePreparedRequest(model, context, context, payload)).toBeDefined();
+	}
 });
 
 test("legacy Codex capture requires instructions and preserves exact prefix matching", () => {

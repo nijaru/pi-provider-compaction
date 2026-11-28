@@ -1,7 +1,7 @@
 import type { Model, TranscriptContext } from "@earendil-works/pi-ai";
 import { getCurrentSystemPrompt, getCurrentTools, getDeclaredTools, normalizeContext, resolveTranscript } from "@earendil-works/pi-ai";
 import { createGrammarToolInputProperties } from "@earendil-works/pi-ai/api/constrained-sampling";
-import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
+import { prepareResponsesPrompt } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { isObject, type JsonObject, type ResponseItem } from "./protocol";
 
 const TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -13,8 +13,14 @@ export function equal(left: unknown, right: unknown): boolean {
 	return JSON.stringify(left) === JSON.stringify(right);
 }
 
+interface RequestLayout {
+	configurationUpdateEffort?: string;
+	effortBaseline?: "initial";
+	legacyCodexPrompt: boolean;
+}
+
 /** Validator only. No serialized item from this function is transmitted. */
-export function serializeInput(model: Model<any>, context: TranscriptContext, declarations = context, configurationUpdateEffort?: string, legacyCodexPrompt = false): ResponseItem[] {
+function serializeRequest(model: Model<any>, context: TranscriptContext, declarations = context, layout: RequestLayout = { legacyCodexPrompt: false }) {
 	const compat = model.compat as Record<string, unknown> | undefined;
 	const flag = (name: string) => compat?.[name] === true;
 	const codex = model.api === "openai-codex-responses";
@@ -23,11 +29,12 @@ export function serializeInput(model: Model<any>, context: TranscriptContext, de
 	const head = normalized.messages[0];
 	// Older Codex adapters put only the initial prompt text in `instructions`.
 	// Keep the system message's position and tool declarations for conversion.
-	const inputContext = legacyCodexPrompt && head?.role === "system"
+	const inputContext = layout.legacyCodexPrompt && head?.role === "system"
 		? { ...normalized, messages: [{ ...head, content: "" }, ...normalized.messages.slice(1)] }
 		: normalized;
-	return convertResponsesMessages(model, inputContext, model.api === "azure-openai-responses" ? AZURE_TOOL_CALL_PROVIDERS : TOOL_CALL_PROVIDERS, {
-		configurationUpdateEffort,
+	const { input, requestEffortBaseline } = prepareResponsesPrompt(model, inputContext, model.api === "azure-openai-responses" ? AZURE_TOOL_CALL_PROVIDERS : TOOL_CALL_PROVIDERS, {
+		configurationUpdateEffort: layout.configurationUpdateEffort,
+		effortBaseline: layout.effortBaseline,
 		grammarToolInputProperties: createGrammarToolInputProperties(getDeclaredTools(tools.messages), flag("supportsOpenAIGrammarTools")),
 		supportsMidConvoSystemMessages: flag("supportsMidConvoSystemMessages"),
 		supportsAdditionalTools: flag("supportsAdditionalTools"),
@@ -37,23 +44,67 @@ export function serializeInput(model: Model<any>, context: TranscriptContext, de
 			supportsStrictMode: (compat?.supportsStrictMode as boolean | undefined) ?? model.api !== "openai-responses",
 			supportsOpenAIGrammarTools: flag("supportsOpenAIGrammarTools"),
 		},
-	}) as unknown as ResponseItem[];
+	});
+	return { input: input as unknown as ResponseItem[], requestEffortBaseline };
 }
 
-export interface PreparedRequest {
+export function serializeInput(model: Model<any>, context: TranscriptContext): ResponseItem[] {
+	return serializeRequest(model, context).input;
+}
+
+export interface PreparedRequest extends RequestLayout {
 	context: TranscriptContext;
 	canonical: TranscriptContext;
 	payload: JsonObject & { input: ResponseItem[] };
 	/** The portable wire input before our sole summary substitution. */
 	portableInput: ResponseItem[];
-	/** The final request-only effort update; historical efforts come from the transcript. */
-	configurationUpdateEffort?: string;
-	legacyCodexPrompt: boolean;
 	replacement?: { index: number; count: number };
 	createdAt: number;
 }
 
 export type CaptureRejection = "unsupported payload shape" | "stateful request" | "snapshot exceeds size limit" | "prepared input differs from serializer";
+
+function reasoningEffort(reasoning: unknown): string | undefined {
+	return isObject(reasoning) && typeof reasoning.effort === "string" ? reasoning.effort : undefined;
+}
+
+function inlineEffort(item: ResponseItem | undefined): string | undefined {
+	return item?.type === "configuration_update" ? reasoningEffort(item.reasoning) : undefined;
+}
+
+function matchRequest(model: Model<any>, context: TranscriptContext, payload: JsonObject & { input: ResponseItem[] }): RequestLayout | undefined {
+	const codex = model.api === "openai-codex-responses";
+	const compat = model.compat;
+	const usesUpdates = (model.api === "openai-responses" || codex) && compat && "supportsMidConvoEffort" in compat && compat.supportsMidConvoEffort === true;
+	const trailing = usesUpdates ? inlineEffort(payload.input.at(-1)) : undefined;
+	const baseline = reasoningEffort(payload.reasoning);
+	const offEffort = model.thinkingLevelMap?.off;
+	if (codex && usesUpdates && baseline !== undefined) {
+		// Pi 1.7 puts the initial effort in reasoning.effort and omits repeated
+		// updates. Use the wire's last effective effort, then validate both the
+		// baseline and the entire transcript (including placement of updates).
+		let effort = baseline;
+		for (const item of payload.input) effort = inlineEffort(item) ?? effort;
+		const layout = { configurationUpdateEffort: effort, effortBaseline: "initial", legacyCodexPrompt: false } as const;
+		const rendered = serializeRequest(model, context, context, layout);
+		if (rendered.requestEffortBaseline === baseline && equal(rendered.input, payload.input)) return layout;
+		// Pi 1.6 used a fixed baseline with an explicit tail. A full stream
+		// with no effort option instead uses the model's off effort and no updates.
+		const legacyUpdates = baseline === "medium" && trailing !== undefined;
+		const noUpdates = trailing === undefined && model.reasoning && baseline === (offEffort === undefined ? "none" : offEffort);
+		if (!legacyUpdates && !noUpdates) return;
+	} else if (codex && usesUpdates) {
+		// A reasoning model cannot lose its top-level effort unless the adapter
+		// actually supports omitting it when reasoning is off.
+		if (trailing !== undefined || payload.reasoning !== undefined || (model.reasoning && offEffort !== null)) return;
+	}
+	const layout = { configurationUpdateEffort: trailing, legacyCodexPrompt: false };
+	if (equal(serializeRequest(model, context, context, layout).input, payload.input)) return layout;
+	if (codex && typeof payload.instructions === "string" && payload.instructions.length > 0) {
+		layout.legacyCodexPrompt = true;
+		if (equal(serializeRequest(model, context, context, layout).input, payload.input)) return layout;
+	}
+}
 
 export function capturePreparedRequest(
 	model: Model<any>, context: TranscriptContext, canonical: TranscriptContext, payload: unknown,
@@ -63,22 +114,10 @@ export function capturePreparedRequest(
 	// Reject stateful provider requests: coverage must be the complete visible input.
 	if (payload.previous_response_id || payload.conversation) { reject("stateful request"); return; }
 	if (Buffer.byteLength(JSON.stringify({ context, payload })) > MAX_SNAPSHOT_BYTES) { reject("snapshot exceeds size limit"); return; }
-	// Read the actual prepared request's mode, not provider/auth guesses. Exact conversion
-	// below still validates every historical update, its position and its complete shape.
-	const last = payload.input.at(-1);
-	const compat = model.compat as Record<string, unknown> | undefined;
-	const codex = model.api === "openai-codex-responses";
-	const configurationUpdateEffort = (model.api === "openai-responses" || codex) && compat?.supportsMidConvoEffort === true &&
-		last?.type === "configuration_update" && isObject(last.reasoning) && typeof last.reasoning.effort === "string"
-		? last.reasoning.effort : undefined;
-	let legacyCodexPrompt = false;
-	let expected = serializeInput(model, context, context, configurationUpdateEffort);
-	if (!equal(expected, payload.input) && codex && typeof payload.instructions === "string" && payload.instructions.length > 0) {
-		legacyCodexPrompt = true;
-		expected = serializeInput(model, context, context, configurationUpdateEffort, legacyCodexPrompt);
-	}
-	if (!equal(expected, payload.input)) { reject("prepared input differs from serializer"); return; }
-	return { legacyCodexPrompt, context: structuredClone(context), canonical: structuredClone(canonical), payload: structuredClone(payload) as PreparedRequest["payload"], portableInput: expected, configurationUpdateEffort, createdAt: Date.now() };
+	const prepared = payload as PreparedRequest["payload"];
+	const layout = matchRequest(model, context, prepared);
+	if (!layout) { reject("prepared input differs from serializer"); return; }
+	return { ...layout, context: structuredClone(context), canonical: structuredClone(canonical), payload: structuredClone(prepared), portableInput: structuredClone(prepared.input), createdAt: Date.now() };
 }
 
 function promptCount(input: readonly ResponseItem[]): number {
@@ -88,9 +127,17 @@ function promptCount(input: readonly ResponseItem[]): number {
 }
 
 function serializePrefix(model: Model<any>, snapshot: PreparedRequest, prefix: TranscriptContext): ResponseItem[] {
-	const input = serializeInput(model, prefix, snapshot.context, snapshot.configurationUpdateEffort, snapshot.legacyCodexPrompt);
-	// The converter appends the next reply's effort even to a partial transcript.
-	// It is not historical coverage and must remain in the live suffix on replay.
+	if (snapshot.effortBaseline === "initial") {
+		// Render history with a distinct validation-only effort. Otherwise deduplication
+		// makes a real historical update indistinguishable from a request-only tail.
+		const efforts = new Set(prefix.messages.flatMap((msg) => msg.role === "assistant" ? [msg.providerThinkingLevel] : []));
+		let marker = "\0";
+		while (efforts.has(marker)) marker += "\0";
+		const { input } = serializeRequest(model, prefix, snapshot.context, { ...snapshot, configurationUpdateEffort: marker });
+		return inlineEffort(input.at(-1)) === marker ? input.slice(0, -1) : input;
+	}
+	const { input } = serializeRequest(model, prefix, snapshot.context, snapshot);
+	// The request-only tail is not historical coverage.
 	return snapshot.configurationUpdateEffort === undefined ? input : input.slice(0, -1);
 }
 
