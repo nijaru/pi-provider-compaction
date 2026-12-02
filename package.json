@@ -1,6 +1,6 @@
 {
   "name": "@nijaru/pi-provider-compaction",
-  "version": "0.0.19",
+  "version": "0.0.20",
   "type": "module",
   "description": "Provider-native context compaction adapters for Pi",
   "keywords": [
