@@ -40,7 +40,7 @@ async function loadExternalExtension(path: string): Promise<(pi: ExtensionAPI, o
 	return (await import(`data:text/javascript;base64,${Buffer.from(await built.outputs[0]!.text()).toString("base64")}`)).default;
 }
 
-async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; flagValues?: Map<string, string | boolean>; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
+async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; flagValues?: Map<string, string | boolean>; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; fastLast?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
 	const directory = await mkdtemp(join(tmpdir(), "provider-compaction-fixture-"));
 	const requests: { url: string; body: any; headers: Headers }[] = [];
 	const authControl: { key: string; beforeResolve?: () => void; beforeNative?: () => void } = { key: "fixture" };
@@ -94,7 +94,7 @@ async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst
 		cwd: directory, agentDir: directory, settingsManager: settings, modelRuntime: runtime, extensionFlagValues: options.flagValues,
 		resourceLoaderOptions: {
 			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: "Fixture policy",
-			extensionFactories: [...(options.firstHooks ? [options.firstHooks] : []), ...(options.fastFactory ? [options.fastFactory] : []), ...(options.hooksFirst ? hooks : []), extension, ...(!options.hooksFirst ? hooks : [])],
+			extensionFactories: [...(options.firstHooks ? [options.firstHooks] : []), ...(options.fastFactory && !options.fastLast ? [options.fastFactory] : []), ...(options.hooksFirst ? hooks : []), extension, ...(options.fastFactory && options.fastLast ? [options.fastFactory] : []), ...(!options.hooksFirst ? hooks : [])],
 		},
 	});
 	const { session } = await createAgentSessionFromServices({ services, model, thinkingLevel: options.thinking ? "low" : undefined, sessionManager: manager, tools: [] });
@@ -244,7 +244,25 @@ describe("Pi runner + real Responses adapter", () => {
 		} finally { await f.close(); }
 	});
 
-	test.skipIf(!process.env.PI_FAST_MODE_FIXTURE_PATH)("installed pi-fast-mode composes with native compaction and survives reload", async () => {
+	test("a replaced observer leaves ordinary compaction to Pi before any native spend", async () => {
+		const f = await fixture({ legacy: true });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			await f.session.prompt("B ".repeat(100));
+			const before = f.requests.length;
+			f.runtime.registerProvider("fixture", { api: "openai-responses", streamSimple: f.legacyStream });
+			const result = await f.session.compact();
+			expect(result.summary).toContain("Portable summary fixture");
+			expect(f.requests.slice(before)).toHaveLength(1);
+			expect(f.requests.at(-1)!.url).not.toEndWith("/compact");
+			expect(f.manager.getBranch()).toContainEqual(expect.objectContaining({
+				customType: "pi-provider-compaction:diagnostic", data: { status: "portable: provider route changed since capture" },
+			}));
+			expect(f.errors).toEqual([]);
+		} finally { await f.close(); }
+	});
+
+	for (const fastLast of [false, true]) test.skipIf(!process.env.PI_FAST_MODE_FIXTURE_PATH)(`pi-fast-mode composes with native compaction and survives reload (fast last=${fastLast})`, async () => {
 		const fastFactory = await loadExternalExtension(process.env.PI_FAST_MODE_FIXTURE_PATH!);
 		const agentDir = await mkdtemp(join(tmpdir(), "provider-compaction-fast-config-"));
 		const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -256,7 +274,7 @@ describe("Pi runner + real Responses adapter", () => {
 			const peak = process.env.PI_PEAK_HOURS_FIXTURE_PATH ? await loadExternalExtension(process.env.PI_PEAK_HOURS_FIXTURE_PATH) : undefined;
 			const peakConfig = join(agentDir, "peak.json");
 			await writeFile(peakConfig, JSON.stringify({ schedules: [{ providers: ["openai-codex"], outside: 0.5 }] }));
-			f = await fixture({ api: "openai-codex-responses", fastFactory, cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 }, ...(peak ? { hooks: (pi) => peak(pi, { configPath: peakConfig }) } : {}) });
+			f = await fixture({ api: "openai-codex-responses", fastFactory, fastLast, cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 }, ...(peak ? { hooks: (pi) => peak(pi, { configPath: peakConfig }) } : {}) });
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
 			const result = await f.session.compact();

@@ -405,9 +405,13 @@ export default function (pi: ExtensionAPI): void {
 		const branchHash = digest(branch);
 		const source = cached ?? capture!;
 		if (context.sessionManager.getSessionId() !== source.sessionId || !equal(branch, event.branchEntries) || !unchanged(branch, source.branchLength, source.branchHash)) return reject("history/session changed since capture");
+		const sameRoute = () => context.model?.id === source.model.id && context.model?.provider === source.model.provider && context.model?.api === source.model.api &&
+			observer?.isInstalled() === true && context.modelRegistry.getProvider(source.model.provider) === source.provider;
+		// Catalog recomposition or a successor stream can detach our snapshot while
+		// idle. No request has been sent; leave ordinary compaction to Pi.
+		if (!sameRoute()) return reject("provider route changed since capture");
 		const current = () => ticket === generation && !event.signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) && !genericReason(context) &&
-			context.model?.id === source.model.id && context.model?.provider === source.model.provider && context.model?.api === source.model.api &&
-			observer?.isInstalled() === true && context.modelRegistry.getProvider(source.model.provider) === source.provider && unchanged(context.sessionManager.getBranch(), branch.length, branchHash);
+			sameRoute() && unchanged(context.sessionManager.getBranch(), branch.length, branchHash);
 		const auth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
 		if (!current()) return cancelled();
 		if (!auth.ok || routeDigest(auth) !== source.authHash) return reject("auth changed since capture");
