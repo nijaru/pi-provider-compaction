@@ -997,11 +997,11 @@ describe("cached portable summaries", () => {
 			expect((result.details as any).providerCompaction.path).toBe("cached + native");
 		} finally { await f.close(); }
 	});
-	for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_CACHE_POLICY_FIXTURE_PATH)(`idle policy buys one cached summary (policy first=${hooksFirst})`, async () => {
+	for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_IDLE_COMPACTION_FIXTURE_PATH)(`idle compaction buys one cached summary (scheduler first=${hooksFirst})`, async () => {
 		const f = await fixture({
-			hooks: await loadExternalExtension(process.env.PI_CACHE_POLICY_FIXTURE_PATH!), hooksFirst,
+			hooks: await loadExternalExtension(process.env.PI_IDLE_COMPACTION_FIXTURE_PATH!), hooksFirst,
 			cacheTtl: 5.2, cost: { input: 20, output: 10, cacheRead: 0.1, cacheWrite: 0 },
-			settings: { cachePolicy: { enabled: true, compactBeforeExpiry: true }, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 40 } },
+			settings: { idleCompaction: { enabled: true }, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 40 } },
 			beforeReply() {
 				return completion("Portable summary fixture", true, false, 60_000);
 			},
