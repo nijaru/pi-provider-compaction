@@ -19,9 +19,9 @@ const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
 const checkpoint = { type: "compaction", encrypted_content: "native-prefix" };
 const usage = { input_tokens: 20, output_tokens: 4, total_tokens: 24 };
-function completion(text: string, cached = false, truncated = false): Response {
+function completion(text: string, cached = false, truncated = false, cachedTokens = 15): Response {
 	const item = { type: "message", id: "msg_fixture", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
-	const response = { id: "resp_fixture", status: truncated ? "incomplete" : "completed", ...(truncated ? { incomplete_details: { reason: "max_output_tokens" } } : {}), output: [item], usage: cached ? { ...usage, input_tokens_details: { cached_tokens: 15 } } : usage };
+	const response = { id: "resp_fixture", status: truncated ? "incomplete" : "completed", ...(truncated ? { incomplete_details: { reason: "max_output_tokens" } } : {}), output: [item], usage: cached ? { ...usage, input_tokens: cachedTokens + 5, total_tokens: cachedTokens + 9, input_tokens_details: { cached_tokens: cachedTokens } } : usage };
 	const events = [
 		{ type: "response.created", response: { ...response, status: "in_progress", output: [] } },
 		{ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
@@ -883,16 +883,16 @@ describe("cached portable summaries", () => {
 			expect((result.details as any).readFiles).toEqual(["fixture.txt"]);
 		} finally { await f.close(); }
 	});
-	test.each([false, true])("incomplete cached output has one accounted fallback, or cancels expiry (expiry=%s)", async (expiry) => {
+	test.each([false, true])("incomplete cached output has one accounted fallback, or cancels (cachedOnly=%s)", async (cachedOnly) => {
 		let context: any, bus: any;
 		const f = await fixture({ cached: true, summaryLength: true, cacheTtl: 300, hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); } });
 		try {
 			await f.session.prompt("A ".repeat(1000)); await f.session.prompt("B ".repeat(100));
 			const before = f.requests.length;
-			if (expiry) {
+			if (cachedOnly) {
 				let state: any, promise: Promise<boolean> | undefined;
 				bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } });
-				bus.emit("pi-provider-compaction:compact-before-expiry", { context, cycle: state.cycle, isCurrent: () => true, run: async () => { await f.session.compact(); return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
+				bus.emit("pi-provider-compaction:compact-cached", { context, cycle: state.cycle, isCurrent: () => true, run: async () => { await f.session.compact(); return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
 				await expect(promise).rejects.toThrow();
 				expect(f.requests).toHaveLength(before + 1);
 				expect(f.manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
@@ -997,104 +997,81 @@ describe("cached portable summaries", () => {
 			expect((result.details as any).providerCompaction.path).toBe("cached + native");
 		} finally { await f.close(); }
 	});
-	test("expiry requests require the current cache cycle", async () => {
+	for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_CACHE_POLICY_FIXTURE_PATH)(`idle policy buys one cached summary (policy first=${hooksFirst})`, async () => {
+		const f = await fixture({
+			hooks: await loadExternalExtension(process.env.PI_CACHE_POLICY_FIXTURE_PATH!), hooksFirst,
+			cacheTtl: 5.2, cost: { input: 20, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+			settings: { cachePolicy: { enabled: true, compactBeforeExpiry: true }, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 40 } },
+			beforeReply() {
+				return completion("Portable summary fixture", true, false, 60_000);
+			},
+		});
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			await f.session.prompt("B ".repeat(100));
+			const deadline = Date.now() + 3000;
+			while (!f.manager.getBranch().some(entry => entry.type === "compaction") && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+			expect(f.manager.getBranch().filter(entry => entry.type === "compaction")).toMatchObject([
+				{ details: { providerCompaction: { path: "cached" } } },
+			]);
+			expect(f.requests).toHaveLength(3);
+			expect(f.errors).toEqual([]);
+		} finally { await f.close(); }
+	});
+
+	test("cached-only requires the current cycle and returns only portable output even without a TTL", async () => {
 		let context: any, bus: any;
-		const f = await fixture({ cached: true, cacheTtl: 300, hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); } });
+		const f = await fixture({ cached: true, hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); } });
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
 			let state: any; bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } });
 			let promise: Promise<boolean> | undefined, invoked = false;
-			bus.emit("pi-provider-compaction:compact-before-expiry", { context, cycle: "stale", isCurrent: () => true, run: async () => { invoked = true; return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
+			bus.emit("pi-provider-compaction:compact-cached", { context, cycle: "stale", isCurrent: () => true, run: async () => { invoked = true; return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
 			expect(await promise).toBe(false); expect(invoked).toBe(false);
 			const before = f.requests.length;
-			bus.emit("pi-provider-compaction:compact-before-expiry", { context, cycle: state.cycle, isCurrent: () => true, run: async () => { await f.session.compact(); return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
+			bus.emit("pi-provider-compaction:compact-cached", { context, cycle: state.cycle, isCurrent: () => true, run: async () => { await f.session.compact(); return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
 			expect(await promise).toBe(true);
-			expect(f.requests).toHaveLength(before + 2);
+			expect(f.requests).toHaveLength(before + 1);
+			expect(f.manager.getBranch().find((entry) => entry.type === "compaction")).toMatchObject({
+				details: { providerCompaction: { path: "cached" } },
+			});
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
 });
 
-for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_COMPACTOR_FIXTURE_PATH)(`real companion schedules one cached expiry transaction (compactor first=${hooksFirst})`, async () => {
+for (const phase of ["before", "during", "invalidated", "revoked"] as const) test(`cached-only cancels without fallback: ${phase}`, async () => {
+	let context: any, bus: any, authorized = true;
 	const f = await fixture({
-		cached: true, cacheTtl: 2, minimumSummaryTokens: 128, hooksFirst,
-		hooks: await loadExternalExtension(process.env.PI_COMPACTOR_FIXTURE_PATH!),
-		settings: { compactor: { compactBeforeExpiry: true, minContextTokens: 0, leadTimeSeconds: 1 }, compaction: { enabled: true, reserveTokens: 0, keepRecentTokens: 40 } },
+		cached: true,
+		hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); },
+		firstHooks(pi) { pi.on("session_before_compact", async () => {
+			if (phase === "before") await f.session.followUp("New user work");
+			if (phase === "invalidated") pi.events.emit("pi-provider-compaction:invalidate", {});
+			if (phase === "revoked") authorized = false;
+		}); },
+		async beforeReply(body) {
+			if (phase === "during" && JSON.stringify(body).includes("Write a portable context checkpoint")) await f.session.followUp("New user work");
+		},
 	});
 	try {
 		await f.session.prompt("A ".repeat(1000));
 		await f.session.prompt("B ".repeat(100));
 		const before = f.requests.length;
-		const deadline = Date.now() + 3000;
-		while (!f.manager.getBranch().some((entry) => entry.type === "compaction") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(f.manager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(1);
-		const saved = f.manager.getBranch().find((entry) => entry.type === "compaction")!;
-		expect(saved.type === "compaction" && (saved.details as any).providerCompaction.path).toBe("cached + native");
-		expect(f.requests).toHaveLength(before + 2);
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(f.requests).toHaveLength(before + 2);
-		expect(f.manager.getBranch().some((entry) => entry.type === "custom_message")).toBe(false);
+		let state: any, promise: Promise<boolean> | undefined;
+		bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } });
+		bus.emit("pi-provider-compaction:compact-cached", {
+			context, cycle: state.cycle, isCurrent: () => authorized,
+			run: async () => { await f.session.compact(); return true; },
+			respond: (value: Promise<boolean>) => { promise = value; },
+		});
+		await expect(promise).rejects.toThrow();
+		expect(f.requests).toHaveLength(before + (phase === "during" ? 1 : 0));
+		if (phase === "during") expect(f.manager.getBranch().reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toMatchObject({
+			data: { status: "cached-only cancelled: compaction ownership or input changed", usage: { cacheRead: 15 } },
+		});
+		expect(f.manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
 		expect(f.errors).toEqual([]);
 	} finally { await f.close(); }
-});
-
-for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_COMPACTOR_FIXTURE_PATH)("queued input cancels expiry before paid work, compactor first=" + hooksFirst, async () => {
-	let gate = false;
-	let entered!: () => void, release!: () => void;
-	const started = new Promise<void>((resolve) => { entered = resolve; });
-	const released = new Promise<void>((resolve) => { release = resolve; });
-	const f = await fixture({
-		cached: true, cacheTtl: 2, hooksFirst,
-		hooks: await loadExternalExtension(process.env.PI_COMPACTOR_FIXTURE_PATH!),
-		firstHooks(pi) { pi.on("session_before_compact", async () => { if (gate) { entered(); await released; } }); },
-		settings: { compactor: { compactBeforeExpiry: true, minContextTokens: 0, leadTimeSeconds: 1 }, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 40 } },
-	});
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	try {
-		await f.session.prompt("A ".repeat(1000));
-		await f.session.prompt("B ".repeat(100));
-		const before = f.requests.length;
-		const ended = new Promise<any>((resolve) => { f.session.subscribe((event) => { if (event.type === "compaction_end") resolve(event); }); });
-		gate = true;
-		await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Expiry did not start")), 3000); })]);
-		await f.session.followUp("Queued input must take priority over idle maintenance.");
-		release();
-		const outcome = await ended;
-		expect(outcome.aborted).toBe(true);
-		expect(f.requests).toHaveLength(before);
-		expect(f.manager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(0);
-		expect(f.session.getFollowUpMessages()).toHaveLength(1);
-		expect(f.errors).toEqual([]);
-	} finally { clearTimeout(timer); release(); await f.close(); }
-});
-
-for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_COMPACTOR_FIXTURE_PATH)("queued input during summary prevents native work, compactor first=" + hooksFirst, async () => {
-	const f = await fixture({
-		cached: true, cacheTtl: 2, hooksFirst,
-		hooks: await loadExternalExtension(process.env.PI_COMPACTOR_FIXTURE_PATH!),
-		async beforeReply(body) {
-			if (JSON.stringify(body).includes("Write a portable context checkpoint")) await f.session.followUp("New user work arrived while the summary was in flight.");
-		},
-		settings: { compactor: { compactBeforeExpiry: true, minContextTokens: 0, leadTimeSeconds: 1 }, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 40 } },
-	});
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	try {
-		await f.session.prompt("A ".repeat(1000));
-		await f.session.prompt("B ".repeat(100));
-		const before = f.requests.length;
-		const outcome = await Promise.race([
-			new Promise<any>((resolve) => { f.session.subscribe((event) => { if (event.type === "compaction_end") resolve(event); }); }),
-			new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Expiry did not finish")), 3000); }),
-		]);
-		expect(outcome.aborted).toBe(true);
-		expect(f.requests).toHaveLength(before + 1);
-		expect(f.manager.getBranch().reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toMatchObject({
-			data: { status: "expiry cancelled: compaction ownership or input changed", usage: { cacheRead: 15 } },
-		});
-		expect(f.requests.slice(before).some((request) => request.url.endsWith("/compact"))).toBe(false);
-		expect(f.manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
-		expect(f.session.getFollowUpMessages()).toHaveLength(1);
-		expect(f.errors).toEqual([]);
-	} finally { clearTimeout(timer); await f.close(); }
 });

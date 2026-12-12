@@ -146,7 +146,7 @@ interface Active {
 	payloadModel?: string;
 }
 
-interface ExpiryAttempt {
+interface CachedAttempt {
 	sessionId: string;
 	cycle: string;
 	isCurrent(): boolean;
@@ -166,7 +166,7 @@ export default function (pi: ExtensionAPI): void {
 	let usageObservers = serveUsageObservers(pi, () => ctx);
 	let observation: Observation | undefined;
 	let compactionRequest = false;
-	let expiryAttempt: ExpiryAttempt | undefined;
+	let cachedAttempt: CachedAttempt | undefined;
 	let lastOutcome: { path: string; elapsedMs: number; usage?: Usage; reason?: string } | undefined;
 	let active: Active | undefined;
 	let pending: { details: NativeCompactionDetails; capture: Captured; summary: string } | undefined;
@@ -176,7 +176,7 @@ export default function (pi: ExtensionAPI): void {
 	let requestSequence = 0;
 	let fallbackReason: string | undefined;
 	const fallback = (reason: string) => { fallbackReason = reason; };
-	const invalidate = () => { generation++; runtimeId = randomUUID(); observation = undefined; active = undefined; pending = undefined; expiryAttempt = undefined; };
+	const invalidate = () => { generation++; runtimeId = randomUUID(); observation = undefined; active = undefined; pending = undefined; };
 	const retire = () => {
 		usageObservers.clear();
 		invalidate();
@@ -209,32 +209,32 @@ export default function (pi: ExtensionAPI): void {
 		if (!isObject(request) || !isObject(request.context) || typeof request.respond !== "function") return;
 		try { request.respond(cacheState(request.context as unknown as ExtensionContext)); } catch { /* Stale requester. */ }
 	});
-	const removeExpiry = pi.events.on("pi-provider-compaction:compact-before-expiry", (request) => {
+	const removeCached = pi.events.on("pi-provider-compaction:compact-cached", (request) => {
 		if (!isObject(request) || !isObject(request.context) || typeof request.respond !== "function" || typeof request.run !== "function" || typeof request.isCurrent !== "function") return;
 		const context = request.context as unknown as ExtensionContext;
 		const run = request.run as () => Promise<boolean>;
 		const authorized = request.isCurrent as () => boolean;
 		const execute = async () => {
 			const state = cacheState(context);
-			if (expiryAttempt || !state.available || state.cycle !== request.cycle || state.expiresAt === undefined || Date.now() >= state.expiresAt || !context.isIdle() || context.hasPendingMessages() || !authorized()) return false;
+			if (cachedAttempt || !state.available || state.cycle !== request.cycle || !context.isIdle() || context.hasPendingMessages() || !authorized()) return false;
 			const ticket = generation;
-			const attempt: ExpiryAttempt = {
+			const attempt: CachedAttempt = {
 				sessionId: context.sessionManager.getSessionId(), cycle: state.cycle,
 				isCurrent: () => {
 					try {
-						return expiryAttempt === attempt && generation === ticket &&
+						return cachedAttempt === attempt && generation === ticket &&
 							context.sessionManager.getSessionId() === attempt.sessionId &&
 							!context.hasPendingMessages() && authorized();
 					} catch { return false; }
 				},
 			};
-			expiryAttempt = attempt;
+			cachedAttempt = attempt;
 			try { return await run(); }
-			finally { if (expiryAttempt === attempt) expiryAttempt = undefined; }
+			finally { if (cachedAttempt === attempt) cachedAttempt = undefined; }
 		};
 		request.respond(execute());
 	});
-	pi.on("session_shutdown", () => { removeCacheState(); removeExpiry(); });
+	pi.on("session_shutdown", () => { removeCacheState(); removeCached(); });
 
 	const observe: ObserveRequest = (model, context, options) => {
 		const owner = ctx;
@@ -372,8 +372,8 @@ export default function (pi: ExtensionAPI): void {
 		const began = Date.now(), ticket = generation;
 		const sessionId = context.sessionManager.getSessionId();
 		fallbackReason = observation?.nativeRejection;
-		const attempt = expiryAttempt;
-		const capture = observation?.native;
+		const attempt = cachedAttempt;
+		const capture = attempt ? undefined : observation?.native;
 		const cached = cacheState(context).available ? observation?.cached : undefined;
 		observation = undefined; pending = undefined;
 		const cancelled = (usage?: Usage, reason = "compaction ownership or input changed") => {
@@ -381,7 +381,7 @@ export default function (pi: ExtensionAPI): void {
 			// that usage in the existing session diagnostic, not a command-only cache.
 			if (usage && ticket === generation && ctx) {
 				try {
-					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "expiry cancelled" : "cancelled"}: ${reason}`, usage });
+					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "cached-only cancelled" : "cancelled"}: ${reason}`, usage });
 				} catch { /* A disposed session cannot accept a diagnostic. */ }
 			}
 			return { cancel: true as const };
@@ -393,7 +393,7 @@ export default function (pi: ExtensionAPI): void {
 		// The provider may run before the companion's handler. Share its live
 		// ownership/input guard instead of paying for work that a later handler cancels.
 		if (attempt) {
-			if (event.reason !== "manual" || !attempt.isCurrent() || !cached || cached.cycle !== attempt.cycle || attempt.signal && attempt.signal !== event.signal) return reject("idle transaction no longer authorized");
+			if (event.reason !== "manual" || !attempt.isCurrent() || !cached || cached.cycle !== attempt.cycle || attempt.signal && attempt.signal !== event.signal) return reject("cached-only transaction no longer authorized");
 			attempt.signal = event.signal;
 		}
 		if (!context.model) return reject("no active model");

@@ -4,7 +4,7 @@ Experimental cache-aware compaction for [Pi](https://github.com/earendil-works/p
 
 **Experimental; qualified backend probes are not production validation.** Real runner/adapter fixtures and live DeepSeek, MiMo and Codex probes pass, with the preservation and cache-hit qualifications below. Broader backend and deployment validation remains incomplete.
 
-[pi-compactor](https://github.com/nijaru/pi-compactor) owns compaction timing and continuation. This extension owns cached summary generation, native request capture, prefix coverage, persistence and replay. It does not change `/fast` or account reporting.
+[pi-compactor](https://github.com/nijaru/pi-compactor) owns ordinary compaction timing and continuation. `pi-cache-policy` owns idle scheduling. This extension owns cached summary generation, native request capture, prefix coverage, persistence and replay. It does not change `/fast` or account reporting.
 
 ## Supported integration
 
@@ -50,7 +50,9 @@ Summary requests reuse prompt caching without advancing the foreground conversat
 
 A cache hit is best effort, not a promised saving. Expiry estimates use the model's declared `promptCache` lifetime for the active tier, measured conservatively from request dispatch. Missing lifetimes remain unknown: DeepSeek, for example, [documents best-effort eviction over hours to days](https://api-docs.deepseek.com/guides/kv_cache/), not a predictable expiry. Pi's successful warmer requests refresh the observed cycle and estimated expiry.
 
-With [pi-compactor's opt-in idle expiry policy](https://github.com/nijaru/pi-compactor#cache-aware-idle-compaction), compaction can run before an estimated expiry. Both extensions share a live ownership/input guard, checked before paid summary and native-checkpoint stages regardless of extension order. A failed or revoked cached-only attempt cancels instead of starting an ordinary summary. It does not start a continuation. Pi owns the final save: a later, unrelated compaction handler can delay or replace the result after this extension returns.
+To request a portable summary only, read the current cycle from `pi-provider-compaction:cache-state`, then emit `pi-provider-compaction:compact-cached` with `{ context, cycle, isCurrent, run, respond }`. The caller supplies a live ownership guard (`isCurrent`) and a `run` callback that starts one manual compaction and awaits it. `respond` receives a promise that resolves to `false` if admission fails or follows the result of `run` otherwise.
+
+The session must be idle at admission. Pending input, lost ownership or an unavailable cache cancels the transaction. An unknown lifetime is allowed; a known elapsed lifetime is not. This path never retries with a standard summary or requests a native checkpoint. Ordinary manual compaction keeps both options. Pi owns the final save: another handler can delay or replace the result after this extension returns.
 
 Cached generation and native acquisition share one portable result. If cached output is empty, truncated or requests tools, ordinary/manual compaction can use one standard fallback; any reported failed-attempt usage is included in the resulting checkpoint. Tools requested by a summarizer are never executed. Native replay requests contain opaque state, so their readable transcript alone does not qualify as a cached portable-summary snapshot.
 
@@ -107,7 +109,7 @@ pi --extension ./dist/index.ts
 
 The manifest loads the built `dist/index.ts`, including a bundled stateless Responses serializer validator; source or host dependency changes require a rebuild. The `.ts` entry keeps Pi's host-module mapping active, avoiding duplicate Pi imports from local development dependencies. Older hosts can load the extension, but native coverage falls back to portable compaction when their wire serializer differs (for example, Pi 0.87.0 serializes whitespace-only tool results differently). `bun run check` rebuilds first and tests the artifact against Pi's actual host serializer, including function-call history replayed as grammar tools. Keep global installation disabled while testing. Publishing and global activation are separate approval steps.
 
-Tests include real Pi 1.7.0 runner/adapter fixtures for all three protocols, repeated prefix compaction, transformed suffix preservation, unchanged fallback, grammar tools, strict defaults, tool IDs, images, prompt updates, cross-model thinking and mid-conversation effort changes. Set `PI_COMPACTOR_FIXTURE_PATH` to a `pi-compactor` entrypoint to check SDK flag precedence and real idle-expiry transactions in both extension orders. Cached-summary fixtures also exercise built-in DeepSeek/Xiaomi dispatch, Anthropic Messages, late tool output, truncated-output fallback and measured usage. Gemini and Vertex API-key routes are fixture-tested with the real adapters, including an OpenAI-to-Gemini model switch; authenticated backend cache hits and Vertex ADC are not live-qualified. The optional installed-fast-mode fixture (`PI_FAST_MODE_FIXTURE_PATH`) checks actual `pi-fast-mode` composition across `/reload`; it creates an isolated fast-mode configuration. `PI_PEAK_HOURS_FIXTURE_PATH` adds request-wide pricing checks in both extension orders, including warming, branch summaries, mixed-API dispatch and composition with `/fast`.
+Tests include real Pi 1.7.0 runner/adapter fixtures for all three protocols, repeated prefix compaction, transformed suffix preservation, unchanged fallback, grammar tools, strict defaults, tool IDs, images, prompt updates, cross-model thinking and mid-conversation effort changes. Set `PI_CACHE_POLICY_FIXTURE_PATH` to the `pi-cache-policy` entrypoint to test idle cached summaries in both load orders. Set `PI_COMPACTOR_FIXTURE_PATH` to a `pi-compactor` entrypoint to check SDK flag precedence in both extension orders. Cached-summary fixtures also exercise built-in DeepSeek/Xiaomi dispatch, Anthropic Messages, late tool output, truncated-output fallback, cached-only cancellation and measured usage. Gemini and Vertex API-key routes are fixture-tested with the real adapters, including an OpenAI-to-Gemini model switch; authenticated backend cache hits and Vertex ADC are not live-qualified. The optional installed-fast-mode fixture (`PI_FAST_MODE_FIXTURE_PATH`) checks actual `pi-fast-mode` composition across `/reload`; it creates an isolated fast-mode configuration. `PI_PEAK_HOURS_FIXTURE_PATH` adds request-wide pricing checks in both extension orders, including warming, branch summaries, mixed-API dispatch and composition with `/fast`.
 
 Authenticated cached-summary smoke tests use synthetic history, including a value beyond the ordinary tool-result excerpt, and check continuation:
 
@@ -134,7 +136,8 @@ The `pi-fast-mode` 0.0.4 composition/reload fixture also passed against Pi 1.4.0
 
 ## Related extensions
 
-- [pi-compactor](https://github.com/nijaru/pi-compactor): timing and continuation.
+- [pi-compactor](https://github.com/nijaru/pi-compactor): ordinary timing and continuation.
+- `pi-cache-policy`: idle cache scheduling.
 - [pi-fast-mode](https://github.com/nijaru/pi-fast-mode): `/fast` and service-tier policy.
 - [pi-usage](https://github.com/nijaru/pi-usage): read-only balances and quota reporting.
 
