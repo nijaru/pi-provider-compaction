@@ -56,7 +56,7 @@ To request a portable summary only, read the current cycle from `pi-provider-com
 
 The session must be idle at admission. Pending input, lost ownership or an unavailable cache cancels the transaction. An unknown lifetime is allowed; a known elapsed lifetime is not. This path never retries with a standard summary or requests a native checkpoint. Ordinary manual compaction keeps both options. Pi owns the final save: another handler can delay or replace the result after this extension returns.
 
-Cached generation and native acquisition share one portable result. If cached output is empty, truncated or requests tools, ordinary/manual compaction can use one standard fallback; any reported failed-attempt usage is included in the resulting checkpoint. Tools requested by a summarizer are never executed. Native replay requests contain opaque state, so their readable transcript alone does not qualify as a cached portable-summary snapshot.
+Cached generation and native acquisition share one portable result. If cached output is empty, truncated or requests tools, ordinary/manual compaction can use one standard fallback; any reported failed-attempt usage is included in the resulting checkpoint. When a cancelled attempt can still write to its session, the diagnostic records total reported `usage` and its `usageByPath` breakdown (cached, standard, native). The breakdown is part of the total, not an additional charge. Tools requested by a summarizer are never executed. Native replay requests contain opaque state, so their readable transcript alone does not qualify as a cached portable-summary snapshot.
 
 ## Coverage and replay
 
@@ -120,7 +120,7 @@ bun run tests/cached-live-smoke.ts deepseek deepseek-flash
 bun run tests/cached-live-smoke.ts openai-codex gpt-6.3-astra --repeat
 ```
 
-They send four requests, plus a native-checkpoint request when eligible, and can incur API charges. A successful smoke is not a summary-quality guarantee.
+They send four requests, plus a native-checkpoint request when eligible. `--repeat` adds four requests and uses larger synthetic prefixes to compare foreground, portable and native cache reads. These tests can incur API charges. A successful smoke is not a summary-quality guarantee.
 
 Authenticated native-protocol smoke tests are separate and send three small requests:
 

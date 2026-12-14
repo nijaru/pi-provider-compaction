@@ -393,19 +393,21 @@ export default function (pi: ExtensionAPI): void {
 		const state = cacheState(context);
 		const cached = state.available ? observation?.cached : undefined;
 		observation = undefined; pending = undefined;
-		const cancelled = (usage?: Usage, reason = "compaction ownership or input changed") => {
+		const usageByPath: { cached?: Usage; standard?: Usage; native?: Usage } = {};
+		const cancelled = (reason = "compaction ownership or input changed") => {
+			const usage = combineUsage(combineUsage(usageByPath.cached, usageByPath.standard), usageByPath.native);
 			// A cancelled attempt has no checkpoint to carry its known bill. Retain
 			// that usage in the existing session diagnostic, not a command-only cache.
 			if (usage && ticket === generation && ctx) {
 				try {
-					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "cached-only cancelled" : "cancelled"}: ${reason}`, usage });
+					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "cached-only cancelled" : "cancelled"}: ${reason}`, usage, usageByPath });
 				} catch { /* A disposed session cannot accept a diagnostic. */ }
 			}
 			return { cancel: true as const };
 		};
 		const reject = (reason: string) => {
 			fallback(reason);
-			return attempt ? cancelled(undefined, reason) : undefined;
+			return attempt ? cancelled(reason) : undefined;
 		};
 		// The provider may run before the companion's handler. Share its live
 		// ownership/input guard instead of paying for work that a later handler cancels.
@@ -456,7 +458,6 @@ export default function (pi: ExtensionAPI): void {
 			if (boundary >= 0) input = selectCoveredPrefix(capture.model, capture.prepared, transcript(projection.entries.slice(0, boundary).flatMap((entry) => entry.messages)), fallback);
 		}
 		let portable: Awaited<ReturnType<typeof compact>> | undefined;
-		let attemptedUsage: Usage | undefined;
 		let summaryPath = "standard";
 		let summaryReason: string | undefined;
 		if (cached) {
@@ -464,29 +465,38 @@ export default function (pi: ExtensionAPI): void {
 			try {
 				const result = await dispatch(signal => cachedSummary(cached, context, event.preparation, event.customInstructions, signal, current));
 				portable = result.result;
-				attemptedUsage = result.usage;
+				usageByPath.cached = result.usage;
 				summaryReason = result.reason;
 				if (portable) summaryPath = "cached";
 			} finally { compactionRequest = false; }
-			if (!current()) return cancelled(attemptedUsage);
+			if (!current()) return cancelled();
 		}
 		const rejection = [fallbackReason, summaryReason].filter(Boolean).join("; ") || undefined;
 		if (!portable) {
-			if (attempt) return cancelled(attemptedUsage, summaryReason ?? "warm cache unavailable");
+			if (attempt) return cancelled(summaryReason ?? "warm cache unavailable");
 			// Without native coverage or a dispatched cached attempt, Pi can own fallback.
-			if (!input && !attemptedUsage) return reject(rejection ?? "native coverage unavailable");
+			if (!input && !usageByPath.cached) return reject(rejection ?? "native coverage unavailable");
 			try {
-				portable = await dispatch(signal => compact(event.preparation, source.model, auth.apiKey, auth.headers as Record<string, string> | undefined, event.customInstructions, signal, context.thinkingLevel, source.provider.streamSimple.bind(source.provider), auth.env, undefined, undefined, source.sessionId));
+				portable = await dispatch(signal => compact(event.preparation, source.model, auth.apiKey, auth.headers as Record<string, string> | undefined, event.customInstructions, signal, context.thinkingLevel, (model, transcript, options) => {
+					// Pi may throw on a truncated/tool-call reply or a failed second
+					// split-turn summary before returning any of the reported usage.
+					const stream = source.provider.streamSimple(model, transcript, options);
+					void stream.result().then(message => {
+						usageByPath.standard = combineUsage(usageByPath.standard, message.usage);
+					}).catch(() => {});
+					return stream;
+				}, auth.env, undefined, undefined, source.sessionId));
 				portable = withFileTracking(portable, event.preparation);
-				portable.usage = combineUsage(attemptedUsage, portable.usage);
+				usageByPath.standard ??= portable.usage;
+				portable.usage = combineUsage(usageByPath.cached, usageByPath.standard);
 			} catch {
-				if (!current()) return cancelled(attemptedUsage);
+				if (!current()) return cancelled();
 				// Returning undefined here would ask Pi to retry a standard summary
 				// that we already attempted, and would lose the known cached bill.
-				return cancelled(attemptedUsage, "portable summary generation failed");
+				return cancelled("portable summary generation failed");
 			}
 		}
-		if (!current() || !portable.summary.trim() || portable.summary === NATIVE_COMPACTION_SUMMARY) return cancelled(portable.usage);
+		if (!current() || !portable.summary.trim() || portable.summary === NATIVE_COMPACTION_SUMMARY) return cancelled();
 		const outcome = (path: string, result: typeof portable, reason?: string) => {
 			lastOutcome = { path, elapsedMs: Date.now() - began, usage: result!.usage, reason };
 			result!.details = { ...(isObject(result!.details) ? result!.details : {}), providerCompaction: lastOutcome };
@@ -498,7 +508,7 @@ export default function (pi: ExtensionAPI): void {
 		const portableUsage = portable.usage;
 		try {
 			const freshAuth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
-			if (!current()) return cancelled(portable.usage);
+			if (!current()) return cancelled();
 			if (!freshAuth.ok || routeDigest(freshAuth) !== capture.authHash) { fallback("auth changed after portable generation"); return outcome(summaryPath, portable, "native auth changed"); }
 			let native: Awaited<ReturnType<typeof requestProviderCompaction>>;
 			compactionRequest = true;
@@ -513,10 +523,11 @@ export default function (pi: ExtensionAPI): void {
 			} finally { compactionRequest = false; }
 			// Both requests have completed. Preserve the bill even if the final
 			// route lookup throws or the checkpoint cannot be committed.
+			usageByPath.native = native.usage;
 			portable.usage = combineUsage(native.usage, portableUsage);
-			if (!current()) return cancelled(portable.usage);
+			if (!current()) return cancelled();
 			const finalAuth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
-			if (!current()) return cancelled(portable.usage);
+			if (!current()) return cancelled();
 			if (!finalAuth.ok || routeDigest(finalAuth) !== capture.authHash) {
 				fallback("auth changed after native generation");
 				return outcome(summaryPath, portable, "native auth changed");
@@ -532,8 +543,11 @@ export default function (pi: ExtensionAPI): void {
 			pending = { details: result.compaction.details as NativeCompactionDetails, capture, summary: portable.summary };
 			return result;
 		} catch (error) {
-			if (error instanceof NativeCompactionValidationError && error.usage !== undefined) portable.usage = combineUsage(error.usage, portableUsage);
-			if (!current()) return cancelled(portable.usage);
+			if (error instanceof NativeCompactionValidationError && error.usage !== undefined) {
+				usageByPath.native = error.usage;
+				portable.usage = combineUsage(error.usage, portableUsage);
+			}
+			if (!current()) return cancelled();
 			fallback("native acquisition or validation failed");
 			return outcome(summaryPath, portable, "native acquisition or validation failed");
 		}

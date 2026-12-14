@@ -819,6 +819,10 @@ describe("cached portable summaries", () => {
 				}
 				expect(result.details).toMatchObject({ providerCompaction: { path: "cached + native" } });
 				expect(summary!.headers.get("session-id")).toBe(sessionId);
+				expect(summary!.headers.get("x-client-request-id")).toBe(sessionId);
+				expect(summary!.body.prompt_cache_key).toBe(sessionId);
+				expect(summary!.body.tools).toEqual(foreground.body.tools);
+				expect(summary!.body.instructions).toEqual(foreground.body.instructions);
 				const prefix = foreground.body.input;
 				expect(summary!.body.input.slice(0, prefix.length)).toEqual(prefix);
 				if (turn === "C") {
@@ -982,16 +986,19 @@ describe("cached portable summaries", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
-	test("a failed standard fallback does not trigger another summary or lose the cached bill", async () => {
+	test.each([false, true])("failed standard fallback preserves each reported bill once (truncated=%s)", async (truncated) => {
 		const f = await fixture({ cached: true, summaryLength: true, beforeReply(body) {
-			if (JSON.stringify(body).includes("<conversation>")) return Response.json({ error: { message: "fixture failure" } }, { status: 400 });
+			if (JSON.stringify(body).includes("<conversation>")) return truncated ? completion("Partial", true, true) : Response.json({ error: { message: "fixture failure" } }, { status: 400 });
 		} });
 		try {
 			await f.session.prompt("A ".repeat(1000)); await f.session.prompt("B ".repeat(100));
 			const before = f.requests.length;
 			await expect(f.session.compact()).rejects.toThrow("Compaction cancelled");
 			expect(f.requests).toHaveLength(before + 2);
-			expect(f.manager.getBranch().at(-1)).toMatchObject({ type: "custom", customType: "pi-provider-compaction:diagnostic", data: { status: "cancelled: portable summary generation failed", usage: { cacheRead: 15 } } });
+			expect(f.manager.getBranch().at(-1)).toMatchObject({ type: "custom", customType: "pi-provider-compaction:diagnostic", data: {
+				status: "cancelled: portable summary generation failed", usage: { cacheRead: truncated ? 30 : 15 },
+				usageByPath: { cached: { cacheRead: 15 }, ...(truncated ? { standard: { cacheRead: 15 } } : {}) },
+			} });
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
@@ -1179,7 +1186,7 @@ for (const phase of ["before", "during", "invalidated", "revoked", "in-flight re
 		expect(f.requests).toHaveLength(before + (phase === "during" || phase === "in-flight revocation" ? 1 : 0));
 		if (phase === "in-flight revocation") expect(aborted).toBe(true);
 		if (phase === "during") expect(f.manager.getBranch().reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toMatchObject({
-			data: { status: "cached-only cancelled: compaction ownership or input changed", usage: { cacheRead: 15 } },
+			data: { status: "cached-only cancelled: compaction ownership or input changed", usage: { cacheRead: 15 }, usageByPath: { cached: { cacheRead: 15 } } },
 		});
 		expect(f.manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
 		expect(f.errors).toEqual([]);
