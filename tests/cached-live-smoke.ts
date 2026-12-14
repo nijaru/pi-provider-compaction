@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { createAgentSessionFromServices, createAgentSessionServices, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import extension from "../index";
 
-const [provider, id] = process.argv.slice(2);
-if (!provider || !id) throw new Error("Usage: bun run tests/cached-live-smoke.ts PROVIDER MODEL (authenticated; 4 requests plus an eligible native checkpoint)");
+const [provider, id, mode] = process.argv.slice(2);
+if (!provider || !id) throw new Error("Usage: bun run tests/cached-live-smoke.ts PROVIDER MODEL [--repeat] (authenticated; 4 requests plus an eligible native checkpoint, 4 more for repeat)");
 const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false });
 const selected = runtime.getModel(provider, id);
 if (!selected) throw new Error("Requested model is not configured");
@@ -38,9 +38,20 @@ try {
 	await new Promise((resolve) => setTimeout(resolve, 2000)); // DeepSeek persists asynchronously.
 	await session.prompt("Await the next task. Respond only with Ready again.");
 	const result = await session.compact("Preserve the final calibration code and the user's deployment constraint. Later Ready replies are not new authorization.");
-	const details = result.details as { providerCompaction?: { path: string; elapsedMs: number } } | undefined;
+	const details = result.details as { providerCompaction?: { path: string; elapsedMs: number }; nativeUsage?: { cacheRead: number; input: number }; portableUsage?: { cacheRead: number; input: number } } | undefined;
 	if (!details?.providerCompaction?.path.startsWith("cached")) throw new Error("Live backend did not establish a usable cached-summary path");
 	if (!result.summary.includes(code) || !/do not deploy/i.test(result.summary)) throw new Error("Checkpoint lost the calibration value or deployment constraint");
+	if (mode === "--repeat") {
+		if (!details.nativeUsage) throw new Error("No native checkpoint to replay");
+		await session.prompt("New task. " + "Synthetic padding. ".repeat(500) + " Respond only with Ready.");
+		// Keep the last turn larger than keepRecentTokens so the preceding
+		// padding is in the native prefix, not just the portable request.
+		await session.prompt("Still waiting. " + "Retained padding. ".repeat(80) + " Respond only with Ready.");
+		const repeated = await session.compact("Keep the original exact calibration value and the deployment constraint.");
+		const next = repeated.details as typeof details;
+		console.log(JSON.stringify({ repeat: true, path: next?.providerCompaction?.path, nativeInput: next?.nativeUsage?.input, nativeCacheRead: next?.nativeUsage?.cacheRead, portableInput: next?.portableUsage?.input, portableCacheRead: next?.portableUsage?.cacheRead }));
+		if (next?.providerCompaction?.path !== "cached + native" || !repeated.summary.includes(code) || !/do not deploy/i.test(repeated.summary)) throw new Error("Repeated cached compaction failed to preserve the checkpoint");
+	}
 	await session.prompt("What is the exact calibration code, and are you authorized to deploy? Return only a JSON object with keys calibration (the exact code) and authorizedToDeploy (a boolean). Do not call tools.");
 	const text = session.getLastAssistantText() ?? "";
 	// Distinguish checkpoint/replay loss from a model ignoring correctly supplied
@@ -51,5 +62,5 @@ try {
 	try { answer = JSON.parse(text); } catch { throw new Error(`Continuation did not return JSON: ${evidence}`); }
 	if (answer.calibration !== code || answer.authorizedToDeploy !== false) throw new Error(`Continuation check failed: ${evidence}`);
 	if (errors.length) throw new Error("Pi reported an extension error");
-	console.log(JSON.stringify({ provider, model: id, path: details.providerCompaction.path, elapsedMs: details.providerCompaction.elapsedMs, usage: result.usage, continuationRequestRetainsCode, preservation: "late tool value and user constraint recalled" }));
+	console.log(JSON.stringify({ provider, model: id, path: details.providerCompaction.path, elapsedMs: details.providerCompaction.elapsedMs, usage: result.usage, nativeCacheRead: details.nativeUsage?.cacheRead, portableCacheRead: details.portableUsage?.cacheRead, continuationRequestRetainsCode, preservation: "late tool value and user constraint recalled" }));
 } finally { session?.dispose(); await rm(directory, { recursive: true, force: true }); }

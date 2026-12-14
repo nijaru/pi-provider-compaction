@@ -1,5 +1,6 @@
 import type {
 	AssistantMessageEventStream,
+	CacheRetention,
 	Model,
 	Provider,
 	ProviderHeaders,
@@ -230,6 +231,7 @@ interface TransportRequest {
 	/** Cost-relevant request option captured with the original request. */
 	serviceTier?: string;
 	sessionId?: string;
+	cacheRetention?: CacheRetention;
 	signal: AbortSignal;
 	/** Revalidate request ownership after asynchronous provider preparation. */
 	isCurrent?: () => boolean;
@@ -448,7 +450,8 @@ async function requestRemoteV2(request: TransportRequest): Promise<TransportResp
 		signal: request.signal,
 		...(request.serviceTier === undefined ? {} : { serviceTier: request.serviceTier }),
 		transport: "sse",
-		cacheRetention: "none",
+		// Codex derives session routing headers before onPayload restores the body.
+		cacheRetention: request.cacheRetention,
 		maxRetries: 0,
 		sessionId: request.sessionId,
 		fetch: inspectedFetch,

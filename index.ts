@@ -292,7 +292,7 @@ export default function (pi: ExtensionAPI): void {
 			if (config.cachedSummaries && supportsCachedSummary(model)) {
 				const cache = evidence.cached;
 				const warming = options.maxTokens === 1 && cache && cache.authHash === identity.authHash && sameCachedPrompt(cache.payload, payload, model.api) && equal(cache.context, context);
-				candidate = warming ? { ...cache!, startedAt, cycle: randomUUID(), usage: undefined, expiresAt: undefined } : captureCachedRequest({
+				candidate = warming ? { ...cache!, replay: undefined, startedAt, cycle: randomUUID(), usage: undefined, expiresAt: undefined } : captureCachedRequest({
 					...identity, context, canonical, options: effectiveOptions, startedAt,
 				}, payload);
 				if (!warming) evidence.cached = undefined;
@@ -316,14 +316,18 @@ export default function (pi: ExtensionAPI): void {
 						result = replaced;
 						prepared.payload = structuredClone(replaced);
 						prepared.replacement = { index: slot, count: details.output.length };
-						// The actual request contains opaque state, not the captured readable prefix.
-						candidate = undefined; evidence.cached = undefined;
+						// Only our own validated substitution can pair the warm wire prefix
+						// with its exact readable checkpoint. Never infer one from opaque input.
+						if (candidate && model.api === "openai-codex-responses") {
+							candidate.replay = { input: prepared.payload.input, slot };
+						} else candidate = undefined;
+						evidence.cached = undefined;
 					} else active = undefined;
 				} else active = undefined;
 			} else active = undefined;
 			evidence.native = {
 				...identity, prepared, model: structuredClone(model), routeHash, policyHash,
-				options: { apiKey: options.apiKey, headers: structuredClone(options.headers), env: structuredClone(options.env), fetch: options.fetch, ...(typeof (options as { serviceTier?: unknown }).serviceTier === "string" ? { serviceTier: (options as { serviceTier: string }).serviceTier } : {}) },
+				options: { cacheRetention: effectiveOptions.cacheRetention, apiKey: options.apiKey, headers: structuredClone(options.headers), env: structuredClone(options.env), fetch: options.fetch, ...(typeof (options as { serviceTier?: unknown }).serviceTier === "string" ? { serviceTier: (options as { serviceTier: string }).serviceTier } : {}) },
 			};
 			return result;
 		};
@@ -374,7 +378,8 @@ export default function (pi: ExtensionAPI): void {
 		fallbackReason = observation?.nativeRejection;
 		const attempt = cachedAttempt;
 		const capture = attempt ? undefined : observation?.native;
-		const cached = cacheState(context).available ? observation?.cached : undefined;
+		const state = cacheState(context);
+		const cached = state.available ? observation?.cached : undefined;
 		observation = undefined; pending = undefined;
 		const cancelled = (usage?: Usage, reason = "compaction ownership or input changed") => {
 			// A cancelled attempt has no checkpoint to carry its known bill. Retain
@@ -472,7 +477,7 @@ export default function (pi: ExtensionAPI): void {
 					provider: capture.provider, model: capture.model, context: capture.prepared.context,
 					input, preparedPayload: capture.prepared.payload, protocol,
 					apiKey: capture.options.apiKey, headers: capture.options.headers, env: capture.options.env,
-					signal: event.signal, isCurrent: current, fetch: capture.options.fetch, sessionId: source.sessionId,
+					signal: event.signal, isCurrent: current, fetch: capture.options.fetch, sessionId: source.sessionId, cacheRetention: capture.options.cacheRetention,
 					...(capture.options.serviceTier === undefined ? {} : { serviceTier: capture.options.serviceTier }),
 				});
 			} finally { compactionRequest = false; }
@@ -493,7 +498,7 @@ export default function (pi: ExtensionAPI): void {
 				nativeUsage: native.usage, portableUsage: portable.usage,
 				coverage: { kind: "summarized-prefix", firstKeptEntryId: portable.firstKeptEntryId, sourceLeafId: branch.at(-1)!.id, sourceHash: branchHash, policyHash: capture.policyHash, inputHash: digest(input), runtimeId },
 			};
-			const result = outcome(`${summaryPath} + native`, { ...portable, usage: combineUsage(native.usage, portable.usage), details }, summaryReason);
+			const result = outcome(`${summaryPath} + native`, { ...portable, usage: combineUsage(native.usage, portable.usage), details }, summaryReason ?? (cached ? undefined : state.reason));
 			pending = { details: result.compaction.details as NativeCompactionDetails, capture, summary: portable.summary };
 			return result;
 		} catch (error) {

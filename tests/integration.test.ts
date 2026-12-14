@@ -757,6 +757,46 @@ describe("request-wide time-of-day pricing", () => {
 });
 
 describe("cached portable summaries", () => {
+	test.each(["short", "none"])("Codex preserves foreground routing across native and repeated compaction (%s)", async (cacheRetention) => {
+		const f = await fixture({ api: "openai-codex-responses", cached: true, thinking: true, settings: { providerCompaction: { cacheRetention } } });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			for (const turn of ["B", "C"]) {
+				await f.session.prompt((turn + " ").repeat(100));
+				const foreground = f.requests.at(-1)!;
+				const before = f.requests.length;
+				const result = await f.session.compact();
+				const [summary, native] = f.requests.slice(before);
+				expect(f.requests).toHaveLength(before + 2);
+				expect(native!.body.input.at(-1)).toEqual({ type: "compaction_trigger" });
+				expect(native!.body.input.slice(0, -1)).toEqual(foreground.body.input.slice(0, native!.body.input.length - 1));
+				const sessionId = cacheRetention === "none" ? null : f.manager.getSessionId();
+				for (const request of [foreground, native!]) {
+					expect(request.headers.get("session-id")).toBe(sessionId);
+					expect(request.headers.get("x-client-request-id")).toBe(sessionId);
+					expect(request.body.prompt_cache_key ?? null).toBe(sessionId);
+				}
+				if (!sessionId) {
+					expect(result.details).toMatchObject({ providerCompaction: { path: "standard + native" } });
+					continue;
+				}
+				expect(result.details).toMatchObject({ providerCompaction: { path: "cached + native" } });
+				expect(summary!.headers.get("session-id")).toBe(sessionId);
+				const prefix = foreground.body.input;
+				expect(summary!.body.input.slice(0, prefix.length)).toEqual(prefix);
+				if (turn === "C") {
+					expect(prefix).toContainEqual(checkpoint);
+					expect(JSON.stringify(prefix)).not.toContain("<summary>");
+					const readable = JSON.stringify(summary!.body.input[prefix.length]);
+					expect(readable).toContain("<summary>");
+					expect(readable).toContain("Portable summary fixture");
+					expect(JSON.stringify(native!.body.input)).not.toContain("<summary>");
+				}
+			}
+			expect(f.errors).toEqual([]);
+		} finally { await f.close(); }
+	});
+
 	test.each([0, 100, 16384])("summary output is independent of reserveTokens=%s", async (reserveTokens) => {
 		const f = await fixture({ cached: true, minimumSummaryTokens: 128, settings: { compaction: { enabled: false, keepRecentTokens: 40, reserveTokens } } });
 		try {
