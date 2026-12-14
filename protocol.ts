@@ -210,9 +210,9 @@ function syntheticCompletion(response: JsonObject, payload: JsonObject): Respons
 async function collectProviderUsage(stream: AssistantMessageEventStream, signal: AbortSignal): Promise<Usage> {
 	let usage: Usage | undefined;
 	for await (const event of stream) {
-		if (signal.aborted) throw new DOMException("Compaction aborted", "AbortError");
 		if (event.type === "error") throw new NativeCompactionValidationError("Native compaction provider stream failed", event.error.usage);
 		if (event.type === "done") usage = event.message.usage;
+		if (signal.aborted) throw new NativeCompactionValidationError("Compaction aborted", usage);
 	}
 	if (!usage) throw new Error("Native compaction provider stream ended without usage");
 	return usage;
@@ -299,7 +299,7 @@ async function requestResponsesCompact(request: TransportRequest): Promise<Trans
 		signal: request.signal,
 		...(request.serviceTier === undefined ? {} : { serviceTier: request.serviceTier }),
 		transport: "sse",
-		cacheRetention: "none",
+		cacheRetention: request.cacheRetention,
 		maxRetries: 0,
 		sessionId: request.sessionId,
 		fetch: bridgeFetch,
@@ -318,9 +318,8 @@ async function requestResponsesCompact(request: TransportRequest): Promise<Trans
 		if (bridgeError) throw new NativeCompactionValidationError("Native compaction transport or validation failed", error instanceof NativeCompactionValidationError ? error.usage : undefined);
 		throw error;
 	});
-	if (bridgeError instanceof NativeCompactionValidationError) throw new NativeCompactionValidationError(bridgeError.message, usage);
-	if (bridgeError) throw bridgeError;
-	if (!compacted || dispatches !== 1) throw new Error("Responses Compact did not complete exactly one request");
+	if (bridgeError) throw new NativeCompactionValidationError("Native compaction transport or validation failed", usage);
+	if (!compacted || dispatches !== 1) throw new NativeCompactionValidationError("Responses Compact did not complete exactly one request", usage);
 	return { output: compacted, usage };
 }
 
@@ -427,15 +426,17 @@ async function requestRemoteV2(request: TransportRequest): Promise<TransportResp
 	let sentInput: ResponseItem[] | undefined;
 	const controller = new AbortController();
 	const signal = AbortSignal.any([request.signal, controller.signal]);
-	const inspections: Promise<{ result: CollectedSse } | { error: unknown }>[] = [];
+	let dispatches = 0;
+	let inspection: Promise<{ result: CollectedSse } | { error: unknown }> | undefined;
 	const inspectedFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 		assertCurrent(request);
+		if (++dispatches !== 1 || !sentInput) return errorResponse(new Error("Unexpected Remote V2 dispatch"));
 		const response = await baseFetch(input, init);
 		if (!response.ok || !response.body) return response;
 		const [providerBody, inspectionBody] = response.body.tee();
 		// Attach the rejection handler immediately: inspection can fail before the
 		// provider finishes consuming its half of the stream.
-		inspections.push(collectCompactionSse(inspectionBody, signal).then((result) => ({ result }), (error: unknown) => ({ error })));
+		inspection = collectCompactionSse(inspectionBody, signal).then((result) => ({ result }), (error: unknown) => ({ error }));
 		return new Response(providerBody, {
 			status: response.status,
 			statusText: response.statusText,
@@ -476,10 +477,10 @@ async function requestRemoteV2(request: TransportRequest): Promise<TransportResp
 	});
 	try {
 		const usage = await collectProviderUsage(stream, request.signal);
-		if (!sentInput || inspections.length !== 1) throw new NativeCompactionValidationError(`Remote V2 observed ${inspections.length} successful provider responses; expected exactly one`, usage);
-		const inspection = await inspections[0]!;
-		if ("error" in inspection) throw new NativeCompactionValidationError("Remote V2 checkpoint validation failed", usage);
-		return { output: buildRemoteV2History(sentInput, inspection.result.item), usage };
+		if (!sentInput || dispatches !== 1 || !inspection) throw new NativeCompactionValidationError("Remote V2 did not complete exactly one request", usage);
+		const inspected = await inspection;
+		if ("error" in inspected) throw new NativeCompactionValidationError("Remote V2 checkpoint validation failed", usage);
+		return { output: buildRemoteV2History(sentInput, inspected.result.item), usage };
 	} finally {
 		controller.abort();
 	}

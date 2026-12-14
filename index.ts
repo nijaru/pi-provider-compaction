@@ -318,9 +318,9 @@ export default function (pi: ExtensionAPI): void {
 						prepared.replacement = { index: slot, count: details.output.length };
 						// Only our own validated substitution can pair the warm wire prefix
 						// with its exact readable checkpoint. Never infer one from opaque input.
-						if (candidate && model.api === "openai-codex-responses") {
+						if (candidate) {
 							candidate.replay = { input: prepared.payload.input, slot };
-						} else candidate = undefined;
+						}
 						evidence.cached = undefined;
 					} else active = undefined;
 				} else active = undefined;
@@ -466,6 +466,7 @@ export default function (pi: ExtensionAPI): void {
 		if (!capture || !protocol || !input) {
 			return outcome(summaryPath, portable, summaryReason ?? fallbackReason);
 		}
+		const portableUsage = portable.usage;
 		try {
 			const freshAuth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
 			if (!current()) return cancelled(portable.usage);
@@ -481,13 +482,13 @@ export default function (pi: ExtensionAPI): void {
 					...(capture.options.serviceTier === undefined ? {} : { serviceTier: capture.options.serviceTier }),
 				});
 			} finally { compactionRequest = false; }
-			if (!current()) return cancelled(combineUsage(native.usage, portable.usage));
+			// Both requests have completed. Preserve the bill even if the final
+			// route lookup throws or the checkpoint cannot be committed.
+			portable.usage = combineUsage(native.usage, portableUsage);
+			if (!current()) return cancelled(portable.usage);
 			const finalAuth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
-			if (!current()) return cancelled(combineUsage(native.usage, portable.usage));
+			if (!current()) return cancelled(portable.usage);
 			if (!finalAuth.ok || routeDigest(finalAuth) !== capture.authHash) {
-				// The checkpoint is no longer safe to commit, but both requests
-				// completed and their known usage still belongs in the session.
-				portable.usage = combineUsage(native.usage, portable.usage);
 				fallback("auth changed after native generation");
 				return outcome(summaryPath, portable, "native auth changed");
 			}
@@ -495,16 +496,16 @@ export default function (pi: ExtensionAPI): void {
 				...(isObject(portable.details) ? portable.details : {}),
 				type: NATIVE_COMPACTION_TYPE, version: 3, provider: capture.model.provider, api: capture.model.api, model: capture.model.id,
 				protocol, identity: identity(capture.model, capture.options), output: native.output,
-				nativeUsage: native.usage, portableUsage: portable.usage,
+				nativeUsage: native.usage, portableUsage,
 				coverage: { kind: "summarized-prefix", firstKeptEntryId: portable.firstKeptEntryId, sourceLeafId: branch.at(-1)!.id, sourceHash: branchHash, policyHash: capture.policyHash, inputHash: digest(input), runtimeId },
 			};
-			const result = outcome(`${summaryPath} + native`, { ...portable, usage: combineUsage(native.usage, portable.usage), details }, summaryReason ?? (cached ? undefined : state.reason));
+			const result = outcome(`${summaryPath} + native`, { ...portable, details }, summaryReason ?? (cached ? undefined : state.reason));
 			pending = { details: result.compaction.details as NativeCompactionDetails, capture, summary: portable.summary };
 			return result;
 		} catch (error) {
-			if (!current()) return cancelled(error instanceof NativeCompactionValidationError ? combineUsage(error.usage, portable.usage) : portable.usage);
+			if (error instanceof NativeCompactionValidationError && error.usage !== undefined) portable.usage = combineUsage(error.usage, portableUsage);
+			if (!current()) return cancelled(portable.usage);
 			fallback("native acquisition or validation failed");
-			if (error instanceof NativeCompactionValidationError && error.usage !== undefined) portable.usage = combineUsage(error.usage, portable.usage);
 			return outcome(summaryPath, portable, "native acquisition or validation failed");
 		}
 	});

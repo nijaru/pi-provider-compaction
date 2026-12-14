@@ -437,14 +437,20 @@ describe("Pi runner + real Responses adapter", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
-	test("repeated compaction covers previous native prefix plus newly summarized retained history", async () => {
-		const f = await fixture();
+	test.each(["openai-responses", "azure-openai-responses"])("%s repeated compaction reuses the native prefix with readable history", async (api) => {
+		const f = await fixture({ api, cached: true });
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
 			const first = await f.session.compact();
 			await f.session.prompt("C ".repeat(100));
+			const prefix = f.requests.at(-1)!.body.input;
+			const before = f.requests.length;
 			const second = await f.session.compact();
+			expect(second.details).toMatchObject({ providerCompaction: { path: "cached + native" } });
+			const summaryInput = f.requests[before]!.body.input;
+			expect(summaryInput.slice(0, prefix.length)).toEqual(prefix);
+			expect(JSON.stringify(summaryInput[prefix.length])).toContain("<summary>");
 			// Pi can report the older entry in session_compact when summary text repeats.
 			expect(second.summary).toBe(first.summary);
 			const native = f.requests.filter((request) => new URL(request.url).pathname.endsWith("/compact"));
@@ -665,8 +671,24 @@ describe("Pi runner + real Responses adapter", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
-	test.each(["rejected", "auth changed", "invalid compact output", "invalid remote checkpoint"])("native fallback preserves portable work and billed usage: %s", async mode => {
-		const f = await fixture({ nativeFailure: mode === "rejected", invalidNative: mode.startsWith("invalid"), api: mode === "invalid remote checkpoint" ? "openai-codex-responses" : undefined });
+	test.each(["rejected", "auth changed", "final lookup throws", "invalid compact output", "invalid remote checkpoint"])("native fallback preserves portable work and billed usage: %s", async mode => {
+		const f = await fixture({
+			nativeFailure: mode === "rejected", invalidNative: mode.startsWith("invalid"),
+			api: mode === "invalid remote checkpoint" ? "openai-codex-responses" : undefined,
+			firstHooks(pi) {
+				if (mode !== "final lookup throws") return;
+				pi.on("session_before_compact", (_event, ctx) => {
+					const registry = ctx.modelRegistry;
+					const original = registry.getApiKeyAndHeaders.bind(registry);
+					f.authControl.beforeNative = () => {
+						registry.getApiKeyAndHeaders = async () => {
+							registry.getApiKeyAndHeaders = original;
+							throw new Error("fixture failure");
+						};
+					};
+				});
+			},
+		});
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
@@ -757,6 +779,21 @@ describe("request-wide time-of-day pricing", () => {
 });
 
 describe("cached portable summaries", () => {
+	test.each(["short", "none"])("Responses Compact inherits foreground session routing (%s)", async (cacheRetention) => {
+		const f = await fixture({ cached: true, settings: { providerCompaction: { cacheRetention } } });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			await f.session.prompt("B ".repeat(100));
+			const foreground = f.requests.at(-1)!;
+			await f.session.compact();
+			const native = f.requests.at(-1)!;
+			expect(native.url.endsWith("/compact")).toBe(true);
+			expect(foreground.headers.get("x-client-request-id")).toBe(cacheRetention === "none" ? null : f.manager.getSessionId());
+			expect(native.headers.get("x-client-request-id")).toBe(foreground.headers.get("x-client-request-id"));
+			expect(native.body.prompt_cache_key).toBe(foreground.body.prompt_cache_key);
+		} finally { await f.close(); }
+	});
+
 	test.each(["short", "none"])("Codex preserves foreground routing across native and repeated compaction (%s)", async (cacheRetention) => {
 		const f = await fixture({ api: "openai-codex-responses", cached: true, thinking: true, settings: { providerCompaction: { cacheRetention } } });
 		try {

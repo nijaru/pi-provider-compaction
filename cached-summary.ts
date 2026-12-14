@@ -41,7 +41,7 @@ export interface CachedRequest extends RequestIdentity {
 	context: TranscriptContext;
 	canonical: TranscriptContext;
 	payload: JsonObject;
-	/** Exact post-substitution Codex prefix paired with the readable pre-substitution payload. */
+	/** Exact post-substitution Responses prefix paired with the readable pre-substitution payload. */
 	replay?: { input: ResponseItem[]; slot: number };
 	options: SimpleStreamOptions;
 	startedAt: number;

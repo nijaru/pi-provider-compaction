@@ -240,6 +240,41 @@ describe("Codex Remote V2 bridge", () => {
 	});
 });
 
+for (const protocol of ["responses-compact", "remote-v2"] as const) test(protocol + " blocks duplicate dispatch before a second network request", async () => {
+	let requests = 0;
+	const provider = {
+		stream(_model: unknown, _context: unknown, options: any) {
+			return asyncStream(async () => {
+				await options.onPayload({ model: directModel.id, input: [] });
+				for (let i = 0; i < 2; i++) {
+					const response = await options.fetch("https://fixture.invalid/responses", { method: "POST" });
+					await response.text();
+					expect(response.ok).toBe(i === 0);
+				}
+			});
+		},
+	} as any;
+	await expect(requestProviderCompaction({
+		protocol, provider, model: protocol === "remote-v2" ? codexModel : directModel,
+		context: normalizeContext({ messages: [] }), input: [], signal: new AbortController().signal,
+		fetch: (async () => {
+			requests++;
+			const response = { output: [checkpoint], usage: { input_tokens: 1, output_tokens: 1 } };
+			return protocol === "remote-v2" ? new Response(`data: ${JSON.stringify({ type: "response.completed", response })}\n\n`) : Response.json(response);
+		}) as unknown as typeof fetch,
+	})).rejects.toMatchObject({ usage });
+	expect(requests).toBe(1);
+});
+
+for (const protocol of ["responses-compact", "remote-v2"] as const) test(protocol + " preserves usage when cancellation races terminal delivery", async () => {
+	const controller = new AbortController();
+	const provider = { stream: () => asyncStream(async () => { controller.abort(); }) } as any;
+	await expect(requestProviderCompaction({
+		protocol, provider, model: protocol === "remote-v2" ? codexModel : directModel,
+		context: normalizeContext({ messages: [] }), input: [], signal: controller.signal,
+	})).rejects.toMatchObject({ usage });
+});
+
 for (const protocol of ["responses-compact", "remote-v2"] as const) for (const stage of ["start", "payload", "fetch"]) test(protocol + " revokes ownership before " + stage + " dispatch", async () => {
 	let current = stage !== "start";
 	let requests = 0;
