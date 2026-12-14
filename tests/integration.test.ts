@@ -40,7 +40,7 @@ async function loadExternalExtension(path: string): Promise<(pi: ExtensionAPI, o
 	return (await import(`data:text/javascript;base64,${Buffer.from(await built.outputs[0]!.text()).toString("base64")}`)).default;
 }
 
-async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; flagValues?: Map<string, string | boolean>; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; fastLast?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
+async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; flagValues?: Map<string, string | boolean>; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; fastLast?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any, signal?: AbortSignal | null) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
 	const directory = await mkdtemp(join(tmpdir(), "provider-compaction-fixture-"));
 	const requests: { url: string; body: any; headers: Headers }[] = [];
 	const authControl: { key: string; beforeResolve?: () => void; beforeNative?: () => void } = { key: "fixture" };
@@ -56,7 +56,7 @@ async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst
 			const response = { id: "resp_native", status: "completed", output: options.invalidNative ? [] : [checkpoint], usage };
 			return new Response(`data: ${JSON.stringify({ type: "response.completed", response })}\n\n`, { headers: { "content-type": "text/event-stream" } });
 		}
-		const override = await options.beforeReply?.(body);
+		const override = await options.beforeReply?.(body, init?.signal);
 		if (override instanceof Response) return override;
 		if (options.api === "openai-completions" && !body.input) {
 			const chunks = [{ choices: [{ index: 0, delta: { role: "assistant", content: "Portable summary fixture" }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24, prompt_tokens_details: { cached_tokens: options.cached ? 15 : 0 } } }];
@@ -492,8 +492,8 @@ describe("Pi runner + real Responses adapter", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
-	test("covered-prefix request-time redaction prevents native transmission", async () => {
-		const f = await fixture({ hooks(pi) {
+	test.each([false, true])("covered-prefix redaction reports all failed paths (cached=%s)", async (cached) => {
+		const f = await fixture({ cached, hooks(pi) {
 			pi.on("context", (event) => ({ messages: event.messages.map((message) => message.role === "user" && JSON.stringify(message.content).includes("A A A") ? { ...message, content: "REDACTED A" } : message) }));
 		} });
 		try {
@@ -502,7 +502,7 @@ describe("Pi runner + real Responses adapter", () => {
 			const result = await f.session.compact();
 			expect(f.requests.some((request) => new URL(request.url).pathname.endsWith("/compact"))).toBe(false);
 			expect((result.details as any).type).toBeUndefined();
-			expect(f.manager.getBranch().reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toMatchObject({ data: { status: "portable: projected prefix differs from request context" } });
+			expect(f.manager.getBranch().reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toMatchObject({ data: { status: "portable: projected prefix differs from request context" + (cached ? "; summary coverage or retained boundary cannot be proved" : "") } });
 		} finally { await f.close(); }
 	});
 	test.each([false, true])("serializer drift reports a fixed content-free native rejection (cached=%s)", async (cached) => {
@@ -995,20 +995,44 @@ describe("cached portable summaries", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
-	test("retired cached attempts do not append diagnostics after invalidation", async () => {
-		let bus: ExtensionAPI["events"];
+	test("invalidation aborts the in-flight cached transport without a retired diagnostic", async () => {
+		let bus: ExtensionAPI["events"], aborted = false;
 		const f = await fixture({ cached: true,
 			hooks(pi) { bus = pi.events; },
-			beforeReply(body) { if (JSON.stringify(body).includes("Write a portable context checkpoint")) bus.emit("pi-provider-compaction:invalidate", undefined); },
+			beforeReply(body, signal) {
+				if (!JSON.stringify(body).includes("Write a portable context checkpoint")) return;
+				bus.emit("pi-provider-compaction:invalidate", undefined);
+				aborted = signal?.aborted === true;
+			},
 		});
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
 			const before = f.requests.length;
 			await expect(f.session.compact()).rejects.toThrow();
+			expect(aborted).toBe(true);
 			expect(f.requests).toHaveLength(before + 1);
 			expect(f.manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
 			expect(f.manager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toHaveLength(0);
+			expect(f.errors).toEqual([]);
+		} finally { await f.close(); }
+	});
+	test("a rejected one-token refresh leaves the foreground native capture intact", async () => {
+		let sent: any;
+		const f = await fixture({ hooks(pi) {
+			pi.on("context_with_system", event => { sent = normalizeContext({ messages: convertToLlm(event.messages) }); });
+		} });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			await f.session.prompt("B ".repeat(100));
+			await f.runtime.streamSimple(f.session.model!, sent, {
+				sessionId: f.manager.getSessionId(), maxTokens: 1,
+				onPayload: () => { f.authControl.key = "rotated"; },
+			}).result();
+			expect(f.authControl.key).toBe("rotated");
+			f.authControl.key = "fixture";
+			const result = await f.session.compact();
+			expect((result.details as any).version).toBe(3);
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
@@ -1118,8 +1142,8 @@ describe("cached portable summaries", () => {
 	});
 });
 
-for (const phase of ["before", "during", "invalidated", "revoked"] as const) test(`cached-only cancels without fallback: ${phase}`, async () => {
-	let context: any, bus: any, authorized = true;
+for (const phase of ["before", "during", "invalidated", "revoked", "in-flight revocation"] as const) test(`cached-only cancels without fallback: ${phase}`, async () => {
+	let context: any, bus: any, authorized = true, aborted = false;
 	const f = await fixture({
 		cached: true,
 		hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); },
@@ -1128,8 +1152,16 @@ for (const phase of ["before", "during", "invalidated", "revoked"] as const) tes
 			if (phase === "invalidated") pi.events.emit("pi-provider-compaction:invalidate", {});
 			if (phase === "revoked") authorized = false;
 		}); },
-		async beforeReply(body) {
-			if (phase === "during" && JSON.stringify(body).includes("Write a portable context checkpoint")) await f.session.followUp("New user work");
+		async beforeReply(body, signal) {
+			if (!JSON.stringify(body).includes("Write a portable context checkpoint")) return;
+			if (phase === "during") await f.session.followUp("New user work");
+			if (phase === "in-flight revocation") {
+				authorized = false;
+				await new Promise<void>(resolve => {
+					const timeout = setTimeout(resolve, 1500);
+					signal?.addEventListener("abort", () => { clearTimeout(timeout); aborted = true; resolve(); }, { once: true });
+				});
+			}
 		},
 	});
 	try {
@@ -1144,7 +1176,8 @@ for (const phase of ["before", "during", "invalidated", "revoked"] as const) tes
 			respond: (value: Promise<boolean>) => { promise = value; },
 		});
 		await expect(promise).rejects.toThrow();
-		expect(f.requests).toHaveLength(before + (phase === "during" ? 1 : 0));
+		expect(f.requests).toHaveLength(before + (phase === "during" || phase === "in-flight revocation" ? 1 : 0));
+		if (phase === "in-flight revocation") expect(aborted).toBe(true);
 		if (phase === "during") expect(f.manager.getBranch().reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toMatchObject({
 			data: { status: "cached-only cancelled: compaction ownership or input changed", usage: { cacheRead: 15 } },
 		});

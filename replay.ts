@@ -7,7 +7,6 @@ import { isObject, type JsonObject, type ResponseItem } from "./protocol";
 const TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 const AZURE_TOOL_CALL_PROVIDERS = new Set([...TOOL_CALL_PROVIDERS, "azure"]);
 export const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
-export const SNAPSHOT_TTL_MS = 5 * 60_000;
 
 export function equal(left: unknown, right: unknown): boolean {
 	return JSON.stringify(left) === JSON.stringify(right);
@@ -59,7 +58,6 @@ export interface PreparedRequest extends RequestLayout {
 	/** The portable wire input before our sole summary substitution. */
 	portableInput: ResponseItem[];
 	replacement?: { index: number; count: number };
-	createdAt: number;
 }
 
 export type CaptureRejection = "unsupported payload shape" | "stateful request" | "snapshot exceeds size limit" | "prepared input differs from serializer";
@@ -117,7 +115,7 @@ export function capturePreparedRequest(
 	const prepared = payload as PreparedRequest["payload"];
 	const layout = matchRequest(model, context, prepared);
 	if (!layout) { reject("prepared input differs from serializer"); return; }
-	return { ...layout, context: structuredClone(context), canonical: structuredClone(canonical), payload: structuredClone(prepared), portableInput: structuredClone(prepared.input), createdAt: Date.now() };
+	return { ...layout, context: structuredClone(context), canonical: structuredClone(canonical), payload: structuredClone(prepared), portableInput: structuredClone(prepared.input) };
 }
 
 function promptCount(input: readonly ResponseItem[]): number {
@@ -171,7 +169,6 @@ function mappedPrefix(snapshot: PreparedRequest, prefix: TranscriptContext): Tra
 }
 
 export function selectCoveredPrefix(model: Model<any>, snapshot: PreparedRequest, prefix: TranscriptContext, reject: (reason: string) => void = () => {}): ResponseItem[] | undefined {
-	if (Date.now() - snapshot.createdAt > SNAPSHOT_TTL_MS) { reject("snapshot expired"); return; }
 	if (!closedTools(prefix)) { reject("prefix has an incomplete tool exchange or failed assistant"); return; }
 	const mapped = mappedPrefix(snapshot, prefix);
 	if (!mapped) { reject("projected prefix differs from request context"); return; }

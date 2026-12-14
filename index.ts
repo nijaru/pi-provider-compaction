@@ -173,10 +173,16 @@ export default function (pi: ExtensionAPI): void {
 	let observer: InstalledObserver | undefined;
 	let unregisterCleanup: (() => void) | undefined;
 	let generation = 0;
+	let lifetime = new AbortController();
 	let requestSequence = 0;
 	let fallbackReason: string | undefined;
 	const fallback = (reason: string) => { fallbackReason = reason; };
-	const invalidate = () => { generation++; runtimeId = randomUUID(); observation = undefined; active = undefined; pending = undefined; };
+	const invalidate = () => {
+		const retired = lifetime;
+		lifetime = new AbortController();
+		generation++; runtimeId = randomUUID(); observation = undefined; active = undefined; pending = undefined;
+		retired.abort();
+	};
 	const retire = () => {
 		usageObservers.clear();
 		invalidate();
@@ -271,27 +277,33 @@ export default function (pi: ExtensionAPI): void {
 		};
 		const handler = async (payload: unknown) => {
 			if (!current()) return payload;
-			const evidence: Observation = { cached: observation?.cached };
+			// A matching one-token refresh is speculative. Don't consume the
+			// foreground capture while resolving its credentials.
+			const prior = observation;
+			const prompt = prior?.cached ?? prior?.native?.prepared;
+			const refresh = options.maxTokens === 1 && prompt && equal(prompt.context, context) && sameCachedPrompt(prompt.payload, payload, model.api);
+			const evidence: Observation = { cached: prior?.cached };
 			observed = evidence;
-			observation = evidence;
+			if (!refresh) observation = evidence;
 			candidate = undefined;
 			const auth = await owner.modelRegistry.getApiKeyAndHeaders(model);
-			if (!current() || observation !== evidence) return payload;
+			if (!current() || observation !== (refresh ? prior : evidence)) return payload;
 			// A registry lookup after payload hooks must describe the credentials used by
 			// THIS request, not a newly rotated account. Header/env rewrites without an
 			// exact auth correspondence are deliberately ineligible.
 			const normalizedHeaders = (headers: ProviderHeaders | undefined) => Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]).sort(([a], [b]) => String(a).localeCompare(String(b)));
 			if (!auth.ok || genericReason(owner) || auth.apiKey !== options.apiKey || (auth.baseUrl ?? model.baseUrl) !== model.baseUrl || !equal(normalizedHeaders(auth.headers), normalizedHeaders(options.headers)) || !equal(auth.env ?? {}, options.env ?? {})) {
-				active = undefined; evidence.cached = undefined;
+				if (!refresh) { active = undefined; evidence.cached = undefined; }
 				return payload;
 			}
 			const provider = owner.modelRegistry.getProvider(model.provider);
 			if (!provider) return payload;
+			observation = evidence;
 			const routeHash = route(model, options);
 			const identity: RequestIdentity = { model, provider, sessionId: manager.getSessionId(), branchLength: branch.length, branchHash, authHash: routeDigest(auth) };
 			if (config.cachedSummaries && supportsCachedSummary(model)) {
 				const cache = evidence.cached;
-				const warming = options.maxTokens === 1 && cache && cache.authHash === identity.authHash && sameCachedPrompt(cache.payload, payload, model.api) && equal(cache.context, context);
+				const warming = refresh && cache && cache.authHash === identity.authHash;
 				candidate = warming ? { ...cache!, replay: undefined, startedAt, cycle: randomUUID(), usage: undefined, expiresAt: undefined } : captureCachedRequest({
 					...identity, context, canonical, options: effectiveOptions, startedAt,
 				}, payload);
@@ -415,8 +427,24 @@ export default function (pi: ExtensionAPI): void {
 		// Catalog recomposition or a successor stream can detach our snapshot while
 		// idle. No request has been sent; leave ordinary compaction to Pi.
 		if (!sameRoute()) return reject("provider route changed since capture");
-		const current = () => ticket === generation && !event.signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) && !genericReason(context) &&
+		const lost = new AbortController();
+		const signal = AbortSignal.any([event.signal, lifetime.signal, lost.signal]);
+		const current = () => ticket === generation && !signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) && !genericReason(context) &&
 			sameRoute() && unchanged(context.sessionManager.getBranch(), branch.length, branchHash);
+		// Abort transports when ownership changes, not just after a paid response.
+		// Pending input and branch edits have no dedicated cancellation event.
+		const dispatch = async <T>(run: (signal: AbortSignal) => Promise<T>) => {
+			let leaf = branch.at(-1)?.id;
+			const watch = setInterval(() => {
+				try {
+					const next = context.sessionManager.getLeafId();
+					if ((attempt && !attempt.isCurrent()) || !sameRoute() || (next !== leaf && !current())) lost.abort();
+					leaf = next ?? undefined;
+				} catch { lost.abort(); }
+			}, 250);
+			try { return await run(signal); }
+			finally { clearInterval(watch); }
+		};
 		const auth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
 		if (!current()) return cancelled();
 		if (!auth.ok || routeDigest(auth) !== source.authHash) return reject("auth changed since capture");
@@ -434,7 +462,7 @@ export default function (pi: ExtensionAPI): void {
 		if (cached) {
 			compactionRequest = true;
 			try {
-				const result = await cachedSummary(cached, context, event.preparation, event.customInstructions, event.signal, current);
+				const result = await dispatch(signal => cachedSummary(cached, context, event.preparation, event.customInstructions, signal, current));
 				portable = result.result;
 				attemptedUsage = result.usage;
 				summaryReason = result.reason;
@@ -442,12 +470,13 @@ export default function (pi: ExtensionAPI): void {
 			} finally { compactionRequest = false; }
 			if (!current()) return cancelled(attemptedUsage);
 		}
+		const rejection = [fallbackReason, summaryReason].filter(Boolean).join("; ") || undefined;
 		if (!portable) {
 			if (attempt) return cancelled(attemptedUsage, summaryReason ?? "warm cache unavailable");
 			// Without native coverage or a dispatched cached attempt, Pi can own fallback.
-			if (!input && !attemptedUsage) return reject(summaryReason ?? fallbackReason ?? "native coverage unavailable");
+			if (!input && !attemptedUsage) return reject(rejection ?? "native coverage unavailable");
 			try {
-				portable = await compact(event.preparation, source.model, auth.apiKey, auth.headers as Record<string, string> | undefined, event.customInstructions, event.signal, context.thinkingLevel, source.provider.streamSimple.bind(source.provider), auth.env, undefined, undefined, source.sessionId);
+				portable = await dispatch(signal => compact(event.preparation, source.model, auth.apiKey, auth.headers as Record<string, string> | undefined, event.customInstructions, signal, context.thinkingLevel, source.provider.streamSimple.bind(source.provider), auth.env, undefined, undefined, source.sessionId));
 				portable = withFileTracking(portable, event.preparation);
 				portable.usage = combineUsage(attemptedUsage, portable.usage);
 			} catch {
@@ -464,7 +493,7 @@ export default function (pi: ExtensionAPI): void {
 			return { compaction: result! };
 		};
 		if (!capture || !protocol || !input) {
-			return outcome(summaryPath, portable, summaryReason ?? fallbackReason);
+			return outcome(summaryPath, portable, rejection);
 		}
 		const portableUsage = portable.usage;
 		try {
@@ -474,13 +503,13 @@ export default function (pi: ExtensionAPI): void {
 			let native: Awaited<ReturnType<typeof requestProviderCompaction>>;
 			compactionRequest = true;
 			try {
-				native = await requestProviderCompaction({
+				native = await dispatch(signal => requestProviderCompaction({
 					provider: capture.provider, model: capture.model, context: capture.prepared.context,
 					input, preparedPayload: capture.prepared.payload, protocol,
 					apiKey: capture.options.apiKey, headers: capture.options.headers, env: capture.options.env,
-					signal: event.signal, isCurrent: current, fetch: capture.options.fetch, sessionId: source.sessionId, cacheRetention: capture.options.cacheRetention,
+					signal, isCurrent: current, fetch: capture.options.fetch, sessionId: source.sessionId, cacheRetention: capture.options.cacheRetention,
 					...(capture.options.serviceTier === undefined ? {} : { serviceTier: capture.options.serviceTier }),
-				});
+				}));
 			} finally { compactionRequest = false; }
 			// Both requests have completed. Preserve the bill even if the final
 			// route lookup throws or the checkpoint cannot be committed.

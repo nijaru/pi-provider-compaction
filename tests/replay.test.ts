@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import type { Model } from "@earendil-works/pi-ai";
-import { capturePreparedRequest, selectCoveredPrefix, substituteSummary, serializeInput, SNAPSHOT_TTL_MS, requestPolicy } from "../replay";
+import { capturePreparedRequest, selectCoveredPrefix, substituteSummary, serializeInput, requestPolicy } from "../replay";
 
 const model = { provider: "openai", api: "openai-responses", id: "test", baseUrl: "https://example.test/v1", input: ["text", "image"], reasoning: false } as Model<any>;
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 1 });
@@ -31,11 +31,17 @@ describe("prefix-only request evidence", () => {
 		expect(result.input[2]).toBe(payload.input[2]);
 		expect(payload.input).toHaveLength(4);
 	});
-	test("stale, oversized, and stateful snapshots cannot acquire native input", () => {
+	test("native coverage survives an hour of inactivity", () => {
 		const payload = { input: serializeInput(model, context) };
 		const snapshot = capturePreparedRequest(model, context, context, payload)!;
-		snapshot.createdAt -= SNAPSHOT_TTL_MS + 1;
-		expect(selectCoveredPrefix(model, snapshot, normalizeContext({ messages: context.messages.slice(0, 2) }))).toBeUndefined();
+		const now = Date.now;
+		try {
+			Date.now = () => now() + 60 * 60_000;
+			expect(selectCoveredPrefix(model, snapshot, context)).toEqual(payload.input.slice(1));
+		} finally { Date.now = now; }
+	});
+	test("oversized and stateful snapshots cannot acquire native input", () => {
+		const payload = { input: serializeInput(model, context) };
 		expect(capturePreparedRequest(model, context, context, { ...payload, previous_response_id: "hidden-server-context" })).toBeUndefined();
 		expect(capturePreparedRequest(model, context, context, { ...payload, oversized: "x".repeat(8 * 1024 * 1024) })).toBeUndefined();
 	});
@@ -45,8 +51,7 @@ describe("prefix-only request evidence", () => {
 		const payload = { input: serializeInput(model, context) };
 		expect(capturePreparedRequest(model, context, context, { input: [{ role: "user", content: "SECRET" }] }, reject)).toBeUndefined();
 		const snapshot = capturePreparedRequest(model, context, context, payload)!;
-		snapshot.createdAt -= SNAPSHOT_TTL_MS + 1;
-		expect(selectCoveredPrefix(model, snapshot, context, reject)).toBeUndefined();
+		expect(selectCoveredPrefix(model, snapshot, normalizeContext({ messages: [user("SECRET")] }), reject)).toBeUndefined();
 		expect(reasons).toHaveLength(2);
 		expect(reasons.every(reason => reason.length > 0)).toBe(true);
 		expect(reasons.join("\n")).not.toContain("SECRET");
