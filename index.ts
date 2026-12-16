@@ -155,6 +155,17 @@ interface CachedAttempt {
 type RequestPath = "cached" | "standard" | "native";
 
 export default function (pi: ExtensionAPI): void {
+	register(pi);
+}
+
+// For the standalone idle scheduler: capture the foreground cache, but never
+// take over manual/automatic summaries or acquire native checkpoints.
+export function registerIdleCache(pi: ExtensionAPI, context: ExtensionContext): void {
+	register(pi, context);
+}
+
+function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
+	const idleOnly = !!idleContext;
 	// Evidence is deliberately process/session-local. A reload cannot prove unchanged
 	// hook/privacy policy, even if the visible summary text happens to match.
 	// Older hosts in the native adapter's supported range lack getSettings.
@@ -262,7 +273,7 @@ export default function (pi: ExtensionAPI): void {
 		const startedAt = Date.now();
 		const sequence = ++requestSequence;
 		const config = configuration();
-		const nativeEnabled = config.nativeCheckpoints && supportsNativeCompaction(model);
+		const nativeEnabled = !idleOnly && config.nativeCheckpoints && supportsNativeCompaction(model);
 		const cachedEnabled = config.cachedSummaries && supportsCachedSummary(model);
 		if (!nativeEnabled) active = undefined;
 		if (!nativeEnabled && !cachedEnabled) {
@@ -366,7 +377,7 @@ export default function (pi: ExtensionAPI): void {
 		if (!supportsNativeCompaction(context.model) && !supportsCachedSummary(context.model)) return;
 		observer = installObserver(pi, context, observe);
 	};
-	pi.on("session_start", (_event, context) => {
+	const start = (context: ExtensionContext) => {
 		retire();
 		usageObservers.dispose();
 		usageObservers = serveUsageObservers(pi, () => ctx);
@@ -378,9 +389,12 @@ export default function (pi: ExtensionAPI): void {
 		unregisterCleanup = registerSessionResourceCleanup((disposedId) => {
 			if (disposedId === undefined || disposedId === sessionId) { retire(); usageObservers.dispose(); }
 		});
+		if (idleOnly) return;
 		const latest = latestCompaction(context.sessionManager.getBranch());
 		if (latest?.summary === NATIVE_COMPACTION_SUMMARY) context.ui.notify("Legacy native compaction has no portable summary. Native replay is disabled; recover from earlier history or start a new session.", "warning");
-	});
+	};
+	pi.on("session_start", (_event, context) => start(context));
+	if (idleContext) start(idleContext);
 	pi.on("before_agent_start", (_event, context) => { install(context); usageObservers.ready(context); });
 	pi.on("model_select", (_event, context) => { invalidate(); install(context); usageObservers.ready(context); });
 	pi.on("session_tree", () => { invalidate(); });
@@ -391,6 +405,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => { if (typeof removeInvalidation === "function") removeInvalidation(); });
 
 	pi.on("session_before_compact", async (event, context) => {
+		if (idleOnly && !cachedAttempt) return;
 		const began = Date.now(), ticket = lifetime;
 		const sessionId = context.sessionManager.getSessionId();
 		fallbackReason = observation?.nativeRejection;
@@ -563,6 +578,7 @@ export default function (pi: ExtensionAPI): void {
 		}
 	});
 	pi.on("session_compact", (event, context) => {
+		if (idleOnly) { observation = undefined; return; }
 		const branch = context.sessionManager.getBranch();
 		// Some Pi versions find the event entry by summary text, which can point to
 		// an older compaction. Use the current branch and still verify ownership below.
