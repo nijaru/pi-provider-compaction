@@ -89,7 +89,8 @@ test("retained-boundary previews do not expose omitted thinking or tool argument
 	expect(instruction).not.toContain("private-argument");
 });
 test("cache preferences accept known retention tiers and reject unknown values", () => {
-	expect(cacheConfig({ providerCompaction: { cachedSummaries: false, cacheRetention: "long" } })).toEqual({ cachedSummaries: false, cacheRetention: "long" });
+	expect(cacheConfig({ providerCompaction: { cachedSummaries: false, cacheRetention: "long" } })).toEqual({ cachedSummaries: false, nativeCheckpoints: false, cacheRetention: "long" });
+	expect(cacheConfig({ providerCompaction: { nativeCheckpoints: "true" } }).nativeCheckpoints).toBe(false);
 	expect(cacheConfig({ providerCompaction: { cacheRetention: "made-up" } }).cacheRetention).toBeUndefined();
 });
 

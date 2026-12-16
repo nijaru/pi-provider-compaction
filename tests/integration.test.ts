@@ -86,7 +86,8 @@ async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst
 	if (options.fastFactory) runtime.registerProvider(model.provider, { api: model.api, baseUrl: model.baseUrl, apiKey: `a.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture-account" } })).toString("base64url")}.c`, models: [model] });
 	else if (options.legacy) runtime.registerProvider(model.provider, { api: model.api, baseUrl: model.baseUrl, apiKey: "fixture", models: [model], streamSimple: legacyStream });
 	else if (!options.builtin) runtime.registerNativeProvider(provider);
-	const settings = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 40, reserveTokens: 1000 }, cacheWarming: "off", ...options.settings });
+	const hybrid = { providerCompaction: { nativeCheckpoints: true } };
+	const settings = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 40, reserveTokens: 1000 }, cacheWarming: "off", ...hybrid, ...options.settings });
 	const manager = SessionManager.inMemory(directory);
 	options.seed?.(manager, model);
 	const hooks = options.hooks ? [options.hooks] : [];
@@ -779,8 +780,40 @@ describe("request-wide time-of-day pricing", () => {
 });
 
 describe("cached portable summaries", () => {
+	test.each(["openai-codex-responses", "openai-responses", "azure-openai-responses"])("%s defaults to one portable request even across repeated compaction", async (api) => {
+		const f = await fixture({ api, cached: true, settings: { providerCompaction: undefined } });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			for (const turn of ["B", "C"]) {
+				await f.session.prompt((turn + " ").repeat(100));
+				const before = f.requests.length;
+				const result = await f.session.compact();
+				expect(f.requests).toHaveLength(before + 1);
+				expect(result.details).toMatchObject({ providerCompaction: { path: "cached" } });
+				expect(Object.keys((result.details as any).providerCompaction.elapsedMsByPath)).toEqual(["cached"]);
+				expect(result.summary).toContain("Portable summary fixture");
+			}
+			expect(JSON.stringify(f.requests.map(r => r.body))).not.toContain("compaction_trigger");
+			expect(f.errors).toEqual([]);
+		} finally { await f.close(); }
+	});
+
+	test("cold Codex without native opt-in leaves standard compaction to Pi", async () => {
+		const f = await fixture({ api: "openai-codex-responses", settings: { providerCompaction: {} } });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			await f.session.prompt("B ".repeat(100));
+			const before = f.requests.length;
+			const result = await f.session.compact();
+			expect(result.summary).toContain("Portable summary fixture");
+			expect(f.requests).toHaveLength(before + 1);
+			expect(result.details).not.toHaveProperty("nativeUsage");
+			expect(f.errors).toEqual([]);
+		} finally { await f.close(); }
+	});
+
 	test.each(["short", "none"])("Responses Compact inherits foreground session routing (%s)", async (cacheRetention) => {
-		const f = await fixture({ cached: true, settings: { providerCompaction: { cacheRetention } } });
+		const f = await fixture({ cached: true, settings: { providerCompaction: { nativeCheckpoints: true, cacheRetention } } });
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
@@ -795,7 +828,7 @@ describe("cached portable summaries", () => {
 	});
 
 	test.each(["short", "none"])("Codex preserves foreground routing across native and repeated compaction (%s)", async (cacheRetention) => {
-		const f = await fixture({ api: "openai-codex-responses", cached: true, thinking: true, settings: { providerCompaction: { cacheRetention } } });
+		const f = await fixture({ api: "openai-codex-responses", cached: true, thinking: true, settings: { providerCompaction: { nativeCheckpoints: true, cacheRetention } } });
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			for (const turn of ["B", "C"]) {
@@ -818,6 +851,7 @@ describe("cached portable summaries", () => {
 					continue;
 				}
 				expect(result.details).toMatchObject({ providerCompaction: { path: "cached + native" } });
+				expect(Object.keys((result.details as any).providerCompaction.elapsedMsByPath)).toEqual(["cached", "native"]);
 				expect(summary!.headers.get("session-id")).toBe(sessionId);
 				expect(summary!.headers.get("x-client-request-id")).toBe(sessionId);
 				expect(summary!.body.prompt_cache_key).toBe(sessionId);

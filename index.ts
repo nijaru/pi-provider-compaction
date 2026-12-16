@@ -153,12 +153,14 @@ interface CachedAttempt {
 	signal?: AbortSignal;
 }
 
+type RequestPath = "cached" | "standard" | "native";
+
 export default function (pi: ExtensionAPI): void {
 	// Evidence is deliberately process/session-local. A reload cannot prove unchanged
 	// hook/privacy policy, even if the visible summary text happens to match.
 	// Older hosts in the native adapter's supported range lack getSettings.
 	// Keep their existing native path; cache preferences require that host API.
-	const configuration = () => typeof pi.getSettings === "function" ? cacheConfig(pi.getSettings()) : { cachedSummaries: false, cacheRetention: undefined };
+	const configuration = () => typeof pi.getSettings === "function" ? cacheConfig(pi.getSettings()) : { cachedSummaries: false, nativeCheckpoints: true, cacheRetention: undefined };
 	const secret = randomBytes(32);
 	const routeDigest = (value: unknown) => createHmac("sha256", secret).update(JSON.stringify(value)).digest("hex");
 	let runtimeId = randomUUID();
@@ -167,7 +169,7 @@ export default function (pi: ExtensionAPI): void {
 	let observation: Observation | undefined;
 	let compactionRequest = false;
 	let cachedAttempt: CachedAttempt | undefined;
-	let lastOutcome: { path: string; elapsedMs: number; usage?: Usage; reason?: string } | undefined;
+	let lastOutcome: { path: string; elapsedMs: number; elapsedMsByPath: Partial<Record<RequestPath, number>>; usage?: Usage; reason?: string } | undefined;
 	let active: Active | undefined;
 	let pending: { details: NativeCompactionDetails; capture: Captured; summary: string } | undefined;
 	let observer: InstalledObserver | undefined;
@@ -264,6 +266,14 @@ export default function (pi: ExtensionAPI): void {
 		const startedAt = Date.now();
 		const sequence = ++requestSequence;
 		const config = configuration();
+		const nativeEnabled = config.nativeCheckpoints && supportsNativeCompaction(model);
+		const cachedEnabled = config.cachedSummaries && supportsCachedSummary(model);
+		if (!nativeEnabled) active = undefined;
+		if (!nativeEnabled && !cachedEnabled) {
+			observation = undefined;
+			if (config.cacheRetention === undefined) return;
+			return Object.assign((payload: unknown) => payload, { cacheRetention: config.cacheRetention });
+		}
 		const effectiveOptions = { ...options, ...(config.cacheRetention === undefined ? {} : { cacheRetention: config.cacheRetention }) };
 		let candidate: CachedRequest | undefined;
 		let observed: Observation | undefined;
@@ -299,9 +309,8 @@ export default function (pi: ExtensionAPI): void {
 			const provider = owner.modelRegistry.getProvider(model.provider);
 			if (!provider) return payload;
 			observation = evidence;
-			const routeHash = route(model, options);
 			const identity: RequestIdentity = { model, provider, sessionId: manager.getSessionId(), branchLength: branch.length, branchHash, authHash: routeDigest(auth) };
-			if (config.cachedSummaries && supportsCachedSummary(model)) {
+			if (cachedEnabled) {
 				const cache = evidence.cached;
 				const warming = refresh && cache && cache.authHash === identity.authHash;
 				candidate = warming ? { ...cache!, replay: undefined, startedAt, cycle: randomUUID(), usage: undefined, expiresAt: undefined } : captureCachedRequest({
@@ -309,7 +318,8 @@ export default function (pi: ExtensionAPI): void {
 				}, payload);
 				if (!warming) evidence.cached = undefined;
 			}
-			if (!supportsNativeCompaction(model)) return payload;
+			if (!nativeEnabled) return payload;
+			const routeHash = route(model, options);
 			const prepared = capturePreparedRequest(model, context, canonical, payload, (reason) => { evidence.nativeRejection = reason; });
 			if (!prepared) { active = undefined; return payload; }
 			const policyHash = digest(requestPolicy(model, prepared));
@@ -389,18 +399,19 @@ export default function (pi: ExtensionAPI): void {
 		const sessionId = context.sessionManager.getSessionId();
 		fallbackReason = observation?.nativeRejection;
 		const attempt = cachedAttempt;
-		const capture = attempt ? undefined : observation?.native;
+		const capture = !attempt && configuration().nativeCheckpoints ? observation?.native : undefined;
 		const state = cacheState(context);
 		const cached = state.available ? observation?.cached : undefined;
 		observation = undefined; pending = undefined;
-		const usageByPath: { cached?: Usage; standard?: Usage; native?: Usage } = {};
+		const usageByPath: Partial<Record<RequestPath, Usage>> = {};
+		const elapsedMsByPath: Partial<Record<RequestPath, number>> = {};
 		const cancelled = (reason = "compaction ownership or input changed") => {
 			const usage = combineUsage(combineUsage(usageByPath.cached, usageByPath.standard), usageByPath.native);
 			// A cancelled attempt has no checkpoint to carry its known bill. Retain
 			// that usage in the existing session diagnostic, not a command-only cache.
 			if (usage && ticket === generation && ctx) {
 				try {
-					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "cached-only cancelled" : "cancelled"}: ${reason}`, usage, usageByPath });
+					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "cached-only cancelled" : "cancelled"}: ${reason}`, usage, usageByPath, elapsedMsByPath });
 				} catch { /* A disposed session cannot accept a diagnostic. */ }
 			}
 			return { cancel: true as const };
@@ -419,7 +430,7 @@ export default function (pi: ExtensionAPI): void {
 		const selection = genericReason(context);
 		if (selection) return reject(selection);
 		if (event.signal.aborted) return reject("compaction aborted");
-		if (!capture && !cached) return reject(fallbackReason ?? "no eligible snapshot");
+		if (!capture && !cached) return reject(fallbackReason ?? (state.cycle ? state.reason : "no eligible snapshot"));
 		const branch = context.sessionManager.getBranch();
 		const branchHash = digest(branch);
 		const source = cached ?? capture!;
@@ -435,7 +446,7 @@ export default function (pi: ExtensionAPI): void {
 			sameRoute() && unchanged(context.sessionManager.getBranch(), branch.length, branchHash);
 		// Abort transports when ownership changes, not just after a paid response.
 		// Pending input and branch edits have no dedicated cancellation event.
-		const dispatch = async <T>(run: (signal: AbortSignal) => Promise<T>) => {
+		const dispatch = async <T>(path: RequestPath, run: (signal: AbortSignal) => Promise<T>) => {
 			let leaf = branch.at(-1)?.id;
 			const watch = setInterval(() => {
 				try {
@@ -444,8 +455,12 @@ export default function (pi: ExtensionAPI): void {
 					leaf = next ?? undefined;
 				} catch { lost.abort(); }
 			}, 250);
+			const started = performance.now();
 			try { return await run(signal); }
-			finally { clearInterval(watch); }
+			finally {
+				clearInterval(watch);
+				elapsedMsByPath[path] = Math.round(performance.now() - started);
+			}
 		};
 		const auth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
 		if (!current()) return cancelled();
@@ -463,7 +478,7 @@ export default function (pi: ExtensionAPI): void {
 		if (cached) {
 			compactionRequest = true;
 			try {
-				const result = await dispatch(signal => cachedSummary(cached, context, event.preparation, event.customInstructions, signal, current));
+				const result = await dispatch("cached", signal => cachedSummary(cached, context, event.preparation, event.customInstructions, signal, current));
 				portable = result.result;
 				usageByPath.cached = result.usage;
 				summaryReason = result.reason;
@@ -477,7 +492,7 @@ export default function (pi: ExtensionAPI): void {
 			// Without native coverage or a dispatched cached attempt, Pi can own fallback.
 			if (!input && !usageByPath.cached) return reject(rejection ?? "native coverage unavailable");
 			try {
-				portable = await dispatch(signal => compact(event.preparation, source.model, auth.apiKey, auth.headers as Record<string, string> | undefined, event.customInstructions, signal, context.thinkingLevel, (model, transcript, options) => {
+				portable = await dispatch("standard", signal => compact(event.preparation, source.model, auth.apiKey, auth.headers as Record<string, string> | undefined, event.customInstructions, signal, context.thinkingLevel, (model, transcript, options) => {
 					// Pi may throw on a truncated/tool-call reply or a failed second
 					// split-turn summary before returning any of the reported usage.
 					const stream = source.provider.streamSimple(model, transcript, options);
@@ -498,7 +513,7 @@ export default function (pi: ExtensionAPI): void {
 		}
 		if (!current() || !portable.summary.trim() || portable.summary === NATIVE_COMPACTION_SUMMARY) return cancelled();
 		const outcome = (path: string, result: typeof portable, reason?: string) => {
-			lastOutcome = { path, elapsedMs: Date.now() - began, usage: result!.usage, reason };
+			lastOutcome = { path, elapsedMs: Date.now() - began, elapsedMsByPath, usage: result!.usage, reason };
 			result!.details = { ...(isObject(result!.details) ? result!.details : {}), providerCompaction: lastOutcome };
 			return { compaction: result! };
 		};
@@ -509,11 +524,12 @@ export default function (pi: ExtensionAPI): void {
 		try {
 			const freshAuth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
 			if (!current()) return cancelled();
+			if (!configuration().nativeCheckpoints) return outcome(summaryPath, portable, "native checkpoints disabled");
 			if (!freshAuth.ok || routeDigest(freshAuth) !== capture.authHash) { fallback("auth changed after portable generation"); return outcome(summaryPath, portable, "native auth changed"); }
 			let native: Awaited<ReturnType<typeof requestProviderCompaction>>;
 			compactionRequest = true;
 			try {
-				native = await dispatch(signal => requestProviderCompaction({
+				native = await dispatch("native", signal => requestProviderCompaction({
 					provider: capture.provider, model: capture.model, context: capture.prepared.context,
 					input, preparedPayload: capture.prepared.payload, protocol,
 					apiKey: capture.options.apiKey, headers: capture.options.headers, env: capture.options.env,

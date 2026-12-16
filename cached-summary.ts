@@ -17,11 +17,12 @@ export interface CacheState {
 	cachedTokens: number;
 	inputTokens: number;
 }
-export interface CacheConfig { cachedSummaries: boolean; cacheRetention?: CacheRetention }
+export interface CacheConfig { cachedSummaries: boolean; nativeCheckpoints: boolean; cacheRetention?: CacheRetention }
 export function cacheConfig(settings: unknown): CacheConfig {
 	const raw = isObject(settings) && isObject(settings.providerCompaction) ? settings.providerCompaction : {};
 	return {
 		cachedSummaries: raw.cachedSummaries !== false,
+		nativeCheckpoints: raw.nativeCheckpoints === true,
 		cacheRetention: raw.cacheRetention === "long" || raw.cacheRetention === "short" || raw.cacheRetention === "none" ? raw.cacheRetention : undefined,
 	};
 }

@@ -34,7 +34,7 @@ for (const [api, adapter] of [["openai-responses", direct], ["azure-openai-respo
 			ui: { notify() {} },
 		};
 		const pi: any = {
-			getSettings: () => ({}),
+			getSettings: () => ({ providerCompaction: { nativeCheckpoints: true } }),
 			on: (name: string, handler: Function) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
 			registerCommand: (name: string, command: any) => commands.set(name, command),
 			appendEntry: (type: string, data: unknown) => diagnostics.push({ type, data }),

@@ -22,7 +22,8 @@ manager.appendMessage({ role: "user", content: "Read the fixture. Preserve its f
 manager.appendMessage({ role: "assistant", api: model.api, provider, model: id, content: [{ type: "toolCall", id: "fixture-read", name: "read", arguments: { path: "synthetic-fixture.txt" } }], usage: zero, stopReason: "toolUse", timestamp: 2 });
 manager.appendMessage({ role: "toolResult", toolCallId: "fixture-read", toolName: "read", content: [{ type: "text", text: "Synthetic filler with no instructions. ".repeat(mode === "--repeat" ? 1500 : 300) + `\nFinal calibration code: ${code}` }], isError: false, timestamp: 3 });
 manager.appendMessage({ role: "assistant", api: model.api, provider, model: id, content: [{ type: "text", text: "Fixture loaded. No deployment performed." }], usage: zero, stopReason: "stop", timestamp: 4 });
-const settings = SettingsManager.inMemory({ compaction: { enabled: false, reserveTokens: 4096, keepRecentTokens: 80 }, cacheWarming: "off" });
+const hybrid = { providerCompaction: { nativeCheckpoints: true } };
+const settings = SettingsManager.inMemory({ compaction: { enabled: false, reserveTokens: 4096, keepRecentTokens: 80 }, cacheWarming: "off", ...hybrid });
 let session: Awaited<ReturnType<typeof createAgentSessionFromServices>>["session"] | undefined;
 let lastPayload: unknown;
 try {

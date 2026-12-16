@@ -18,7 +18,9 @@ Sessions sharing a model runtime share observation dispatchers, not their captur
 
 With the current `pi-peak-hours` companion, the same dispatcher applies request-scoped pricing before terminal usage reaches consumers or cache evidence. This covers foreground responses, warming, portable/native compaction and branch summaries without stacking competing provider wrappers. The SDK's header-record identity establishes ownership for summaries with independent routing IDs; no header content is read, copied or changed. Unknown ownership stays unadjusted. Prices remain estimates, not invoices.
 
-For an eligible request, protocol selection is automatic:
+**Upgrading to 0.0.24:** On Pi versions with `getSettings`, native checkpoints are now opt-in. The default keeps a readable summary across model switches without paying for a second generation. To retain the previous hybrid behavior, set `providerCompaction.nativeCheckpoints` to `true` in `settings.json`. A native request runs after the portable summary succeeds and can incur a separate cache miss. Idle compaction never requests one.
+
+For an eligible native request, protocol selection is automatic:
 
 | Pi API | Native protocol |
 | --- | --- |
@@ -39,7 +41,8 @@ The summary request extends the captured logical prompt, rather than serializing
 ```json
 {
   "providerCompaction": {
-    "cachedSummaries": true
+    "cachedSummaries": true,
+    "nativeCheckpoints": false
   }
 }
 ```
@@ -84,7 +87,7 @@ Legacy v1/v2 whole-history checkpoints remain inspectable but are never reinterp
 
 ## Diagnose portable fallback
 
-Committed compaction entries retain the selected path, elapsed time, reported usage, and estimated cost. Portable fallback appends a `pi-provider-compaction:diagnostic` session entry with a fixed reason. Cancelled attempts with reported usage retain that usage in the same diagnostic record; without a saved checkpoint, Pi's extension API cannot include it in compaction totals. Diagnostics stay out of model context and never include request content, credentials, or backend error text.
+Committed compaction entries retain the selected path, total elapsed time, per-path durations (`elapsedMsByPath` for cached, standard and native attempts), reported usage, and estimated cost. Portable fallback appends a `pi-provider-compaction:diagnostic` session entry with a fixed reason. Cancelled attempts with reported usage retain that usage in the same diagnostic record; without a saved checkpoint, Pi's extension API cannot include it in compaction totals. Diagnostics stay out of model context and never include request content, credentials, or backend error text.
 
 Capture rejection reasons distinguish unsupported payloads, stateful requests, size limits, and prepared input that differs from the bundled serializer. They describe the current request, not a rejection from an earlier capture.
 
