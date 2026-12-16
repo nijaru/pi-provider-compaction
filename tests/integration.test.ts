@@ -998,6 +998,22 @@ describe("cached portable summaries", () => {
 			expect((result.details as any).readFiles).toEqual(["fixture.txt"]);
 		} finally { await f.close(); }
 	});
+	test("file lists alone cannot become a cached or standard checkpoint", async () => {
+		const f = await fixture({ cached: true, hooksFirst: true, hooks(pi) {
+			pi.on("session_before_compact", event => { event.preparation.fileOps.read.add("a.ts"); });
+		}, beforeReply(body) {
+			if (/retained-boundary|<conversation>/.test(JSON.stringify(body))) {
+				return completion("<read-files>\na.ts\n</read-files>", true);
+			}
+		} });
+		try {
+			await f.session.prompt("A ".repeat(1000)); await f.session.prompt("B ".repeat(100));
+			const before = f.requests.length;
+			await expect(f.session.compact()).rejects.toThrow("Compaction cancelled");
+			expect(f.requests).toHaveLength(before + 2);
+			expect(f.manager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+		} finally { await f.close(); }
+	});
 	test.each([false, true])("incomplete cached output has one accounted fallback, or cancels (cachedOnly=%s)", async (cachedOnly) => {
 		let context: any, bus: any;
 		const f = await fixture({ cached: true, summaryLength: true, cacheTtl: 300, hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); } });

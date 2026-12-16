@@ -6,6 +6,12 @@ Experimental cache-aware compaction for [Pi](https://github.com/earendil-works/p
 
 [pi-compactor](https://github.com/nijaru/pi-compactor) owns ordinary compaction timing and continuation. `pi-idle-compaction` owns idle scheduling. This extension owns cached summary generation, native request capture, prefix coverage, persistence and replay. It does not change `/fast` or account reporting.
 
+## Install
+
+```sh
+pi install npm:@nijaru/pi-provider-compaction
+```
+
 ## Supported integration
 
 Pi has replacement provider registration, not composable middleware. This extension only installs request observation where it can preserve the existing provider contract:

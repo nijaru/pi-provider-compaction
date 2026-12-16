@@ -219,6 +219,8 @@ export function summaryInstruction(request: CachedRequest, boundary: number, cus
 
 /** Carry only context-visible file history, never raw prior details hidden by context edits. */
 export function withFileTracking(result: CompactionResult, preparation: CompactionPreparation): CompactionResult {
+	const summary = result.summary.replace(/<(read-files|modified-files)>[\s\S]*?<\/\1>/g, "").trim();
+	if (!summary) return { ...result, summary: "" };
 	const read = new Set(preparation.fileOps.read);
 	const modified = new Set([...preparation.fileOps.edited, ...preparation.fileOps.written]);
 	for (const [tag, target] of [["read-files", read], ["modified-files", modified]] as const) {
@@ -228,7 +230,7 @@ export function withFileTracking(result: CompactionResult, preparation: Compacti
 	for (const path of modified) read.delete(path);
 	const readFiles = [...read].sort(), modifiedFiles = [...modified].sort();
 	const files = `${readFiles.length ? `\n\n<read-files>\n${readFiles.join("\n")}\n</read-files>` : ""}${modifiedFiles.length ? `\n\n<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>` : ""}`;
-	return { ...result, summary: result.summary.replace(/<(read-files|modified-files)>[\s\S]*?<\/\1>/g, "").trim() + files, details: { ...(isObject(result.details) ? result.details : {}), readFiles, modifiedFiles } };
+	return { ...result, summary: summary + files, details: { ...(isObject(result.details) ? result.details : {}), readFiles, modifiedFiles } };
 }
 
 export async function cachedSummary(request: CachedRequest, context: Pick<ExtensionContext, "sessionManager">, preparation: CompactionPreparation, instructions: string | undefined, signal: AbortSignal, current: () => boolean): Promise<{ result?: CompactionResult; usage?: Usage; reason?: string }> {
@@ -267,7 +269,8 @@ export async function cachedSummary(request: CachedRequest, context: Pick<Extens
 		if (!checked || !current()) return { usage: response.usage, reason: "summary request invalidated" };
 		if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall")) return { usage: response.usage, reason: "summary incomplete or requested tools" };
 		const text = response.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim();
-		if (!text) return { usage: response.usage, reason: "empty summary" };
-		return { usage: response.usage, result: withFileTracking({ summary: text, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, usage: response.usage }, preparation) };
+		const result = withFileTracking({ summary: text, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, usage: response.usage }, preparation);
+		if (!result.summary) return { usage: response.usage, reason: "empty summary" };
+		return { usage: response.usage, result };
 	} catch { return { reason: "cached summary dispatch or prefix validation failed" }; }
 }
