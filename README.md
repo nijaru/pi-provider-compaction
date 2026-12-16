@@ -4,7 +4,7 @@ Experimental cache-aware compaction for [Pi](https://github.com/earendil-works/p
 
 **Experimental; qualified backend probes are not production validation.** Real runner/adapter fixtures and live DeepSeek, MiMo and Codex probes pass, with the preservation and cache-hit qualifications below. Broader backend and deployment validation remains incomplete.
 
-[pi-compactor](https://github.com/nijaru/pi-compactor) owns ordinary compaction timing and continuation. `pi-idle-compaction` owns idle scheduling. This extension owns cached summary generation, native request capture, prefix coverage, persistence and replay. It does not change `/fast` or account reporting.
+[pi-compactor](https://github.com/nijaru/pi-compactor) owns ordinary compaction timing and continuation. This extension owns cached summary generation, native request capture, prefix coverage, persistence and replay. It does not change `/fast` or account reporting.
 
 ## Install
 
@@ -139,7 +139,6 @@ The `pi-fast-mode` 0.0.4 composition/reload fixture also passed against Pi 1.4.0
 ## Related extensions
 
 - [pi-compactor](https://github.com/nijaru/pi-compactor): ordinary timing and continuation.
-- `pi-idle-compaction`: idle cache scheduling.
 - [pi-fast-mode](https://github.com/nijaru/pi-fast-mode): `/fast` and service-tier policy.
 - [pi-usage](https://github.com/nijaru/pi-usage): read-only balances and quota reporting.
 
