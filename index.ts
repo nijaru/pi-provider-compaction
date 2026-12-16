@@ -174,7 +174,6 @@ export default function (pi: ExtensionAPI): void {
 	let pending: { details: NativeCompactionDetails; capture: Captured; summary: string } | undefined;
 	let observer: InstalledObserver | undefined;
 	let unregisterCleanup: (() => void) | undefined;
-	let generation = 0;
 	let lifetime = new AbortController();
 	let requestSequence = 0;
 	let fallbackReason: string | undefined;
@@ -182,7 +181,7 @@ export default function (pi: ExtensionAPI): void {
 	const invalidate = () => {
 		const retired = lifetime;
 		lifetime = new AbortController();
-		generation++; runtimeId = randomUUID(); observation = undefined; active = undefined; pending = undefined;
+		runtimeId = randomUUID(); observation = undefined; active = undefined; pending = undefined;
 		retired.abort();
 	};
 	const retire = () => {
@@ -225,12 +224,12 @@ export default function (pi: ExtensionAPI): void {
 		const execute = async () => {
 			const state = cacheState(context);
 			if (cachedAttempt || !state.available || state.cycle !== request.cycle || !context.isIdle() || context.hasPendingMessages() || !authorized()) return false;
-			const ticket = generation;
+			const ticket = lifetime;
 			const attempt: CachedAttempt = {
 				sessionId: context.sessionManager.getSessionId(), cycle: state.cycle,
 				isCurrent: () => {
 					try {
-						return cachedAttempt === attempt && generation === ticket &&
+						return cachedAttempt === attempt && lifetime === ticket &&
 							context.sessionManager.getSessionId() === attempt.sessionId &&
 							!context.hasPendingMessages() && authorized();
 					} catch { return false; }
@@ -262,7 +261,7 @@ export default function (pi: ExtensionAPI): void {
 		// The Azure adapter also accepts API-specific overrides and process-env
 		// fallbacks. Those must not silently select a route absent from our evidence.
 		if (!supportedRouteOptions(model, options)) return;
-		const ticket = generation;
+		const ticket = lifetime;
 		const startedAt = Date.now();
 		const sequence = ++requestSequence;
 		const config = configuration();
@@ -281,7 +280,7 @@ export default function (pi: ExtensionAPI): void {
 		const branchHash = digest(branch);
 		const canonical = transcript(manager.buildSessionProjection().messages);
 		const current = () => {
-			if (sequence !== requestSequence || generation !== ticket || ctx !== owner || options.signal?.aborted || !supportedRouteOptions(model, options)) return false;
+			if (sequence !== requestSequence || lifetime !== ticket || ctx !== owner || options.signal?.aborted || !supportedRouteOptions(model, options)) return false;
 			try { return unchanged(owner.sessionManager.getBranch(), branch.length, branchHash); }
 			catch { retire(); return false; }
 		};
@@ -395,7 +394,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => { if (typeof removeInvalidation === "function") removeInvalidation(); });
 
 	pi.on("session_before_compact", async (event, context) => {
-		const began = Date.now(), ticket = generation;
+		const began = Date.now(), ticket = lifetime;
 		const sessionId = context.sessionManager.getSessionId();
 		fallbackReason = observation?.nativeRejection;
 		const attempt = cachedAttempt;
@@ -409,7 +408,7 @@ export default function (pi: ExtensionAPI): void {
 			const usage = combineUsage(combineUsage(usageByPath.cached, usageByPath.standard), usageByPath.native);
 			// A cancelled attempt has no checkpoint to carry its known bill. Retain
 			// that usage in the existing session diagnostic, not a command-only cache.
-			if (usage && ticket === generation && ctx) {
+			if (usage && ticket === lifetime && ctx) {
 				try {
 					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "cached-only cancelled" : "cancelled"}: ${reason}`, usage, usageByPath, elapsedMsByPath });
 				} catch { /* A disposed session cannot accept a diagnostic. */ }
@@ -441,8 +440,8 @@ export default function (pi: ExtensionAPI): void {
 		// idle. No request has been sent; leave ordinary compaction to Pi.
 		if (!sameRoute()) return reject("provider route changed since capture");
 		const lost = new AbortController();
-		const signal = AbortSignal.any([event.signal, lifetime.signal, lost.signal]);
-		const current = () => ticket === generation && !signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) && !genericReason(context) &&
+		const signal = AbortSignal.any([event.signal, ticket.signal, lost.signal]);
+		const current = () => ticket === lifetime && !signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) && !genericReason(context) &&
 			sameRoute() && unchanged(context.sessionManager.getBranch(), branch.length, branchHash);
 		// Abort transports when ownership changes, not just after a paid response.
 		// Pending input and branch edits have no dedicated cancellation event.
