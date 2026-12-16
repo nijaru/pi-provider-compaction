@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { AssistantMessage, CacheRetention, Model, Provider, SimpleStreamOptions, TranscriptContext, Usage } from "@earendil-works/pi-ai";
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { normalizeContext } from "@earendil-works/pi-ai";
@@ -7,16 +6,6 @@ type CompactionPreparation = Parameters<typeof compact>[0];
 import { closedTools, equal, MAX_SNAPSHOT_BYTES } from "./replay";
 import { isObject, type JsonObject, type ResponseItem } from "./protocol";
 
-export interface CacheState {
-	version: 1;
-	cycle: string;
-	available: boolean;
-	reason: string;
-	expiresAt?: number;
-	ttlSource?: "model";
-	cachedTokens: number;
-	inputTokens: number;
-}
 export interface CacheConfig { cachedSummaries: boolean; nativeCheckpoints: boolean; cacheRetention?: CacheRetention }
 export function cacheConfig(settings: unknown): CacheConfig {
 	const raw = isObject(settings) && isObject(settings.providerCompaction) ? settings.providerCompaction : {};
@@ -46,7 +35,6 @@ export interface CachedRequest extends RequestIdentity {
 	replay?: { input: ResponseItem[]; slot: number };
 	options: SimpleStreamOptions;
 	startedAt: number;
-	cycle: string;
 	usage?: Usage;
 	expiresAt?: number;
 }
@@ -147,7 +135,7 @@ export function summaryPayload(captured: JsonObject, candidate: unknown, api = "
 	return result;
 }
 
-export function captureCachedRequest(request: Omit<CachedRequest, "payload" | "cycle" | "usage" | "expiresAt">, payload: unknown): CachedRequest | undefined {
+export function captureCachedRequest(request: Omit<CachedRequest, "payload" | "usage" | "expiresAt">, payload: unknown): CachedRequest | undefined {
 	if (!supportsCachedSummary(request.model) || !isObject(payload) || !(googleApi(request.model.api) ? googlePayload(payload) : wireKey(payload)) || payload.previous_response_id || payload.conversation ||
 		Buffer.byteLength(JSON.stringify({ context: request.context, payload })) > MAX_SNAPSHOT_BYTES) return;
 	// Opaque native state cannot replace the readable prefix of a portable summary.
@@ -157,7 +145,7 @@ export function captureCachedRequest(request: Omit<CachedRequest, "payload" | "c
 		const { abortSignal: _abort, ...config } = payload.config;
 		payload = { ...payload, config };
 	}
-	return { ...request, context: structuredClone(request.context), canonical: structuredClone(request.canonical), model: structuredClone(request.model), options, payload: structuredClone(payload) as JsonObject, cycle: randomUUID() };
+	return { ...request, context: structuredClone(request.context), canonical: structuredClone(request.canonical), model: structuredClone(request.model), options, payload: structuredClone(payload) as JsonObject };
 }
 
 export function finishCachedRequest(request: CachedRequest, message: AssistantMessage): void {
@@ -169,15 +157,14 @@ export function finishCachedRequest(request: CachedRequest, message: AssistantMe
 	if (seconds !== undefined && Number.isFinite(seconds) && seconds > 0) request.expiresAt = request.startedAt + seconds * 1000;
 }
 
-export function requestCacheState(request: CachedRequest | undefined, reason?: string): CacheState {
+export function requestCacheState(request: CachedRequest | undefined, reason?: string) {
 	const usage = request?.usage;
 	const cachedTokens = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
 	const expired = request?.expiresAt !== undefined && Date.now() >= request.expiresAt;
 	if (request?.options.cacheRetention === "none") reason ??= "cache retention disabled";
-	return { version: 1, cycle: request?.cycle ?? "", available: !!request && !reason && cachedTokens > 0 && !expired,
+	return { available: !!request && !reason && cachedTokens > 0 && !expired,
 		reason: reason ?? (!request ? "no prepared cache snapshot" : expired ? "estimated cache lifetime elapsed" : cachedTokens === 0 ? "no successful cached usage observed" : "cached summary available"),
-		expiresAt: request?.expiresAt, ttlSource: request?.expiresAt === undefined ? undefined : "model", cachedTokens,
-		inputTokens: (usage?.input ?? 0) + cachedTokens };
+	};
 }
 
 export function summaryBoundary(request: CachedRequest, context: Pick<ExtensionContext, "sessionManager">, firstKeptEntryId: string): number | undefined {

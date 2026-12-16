@@ -145,27 +145,9 @@ interface Active {
 	payloadModel?: string;
 }
 
-interface CachedAttempt {
-	sessionId: string;
-	cycle: string;
-	isCurrent(): boolean;
-	signal?: AbortSignal;
-}
-
 type RequestPath = "cached" | "standard" | "native";
 
 export default function (pi: ExtensionAPI): void {
-	register(pi);
-}
-
-// For the standalone idle scheduler: capture the foreground cache, but never
-// take over manual/automatic summaries or acquire native checkpoints.
-export function registerIdleCache(pi: ExtensionAPI, context: ExtensionContext): void {
-	register(pi, context);
-}
-
-function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
-	const idleOnly = !!idleContext;
 	// Evidence is deliberately process/session-local. A reload cannot prove unchanged
 	// hook/privacy policy, even if the visible summary text happens to match.
 	// Older hosts in the native adapter's supported range lack getSettings.
@@ -178,7 +160,6 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 	let usageObservers = serveUsageObservers(pi, () => ctx);
 	let observation: Observation | undefined;
 	let compactionRequest = false;
-	let cachedAttempt: CachedAttempt | undefined;
 	let lastOutcome: { path: string; elapsedMs: number; elapsedMsByPath: Partial<Record<RequestPath, number>>; usage?: Usage; reason?: string } | undefined;
 	let active: Active | undefined;
 	let pending: { details: NativeCompactionDetails; capture: Captured; summary: string } | undefined;
@@ -220,36 +201,6 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 		else if (!reason && cache && (cache.sessionId !== context.sessionManager.getSessionId() || context.model?.id !== cache.model.id || context.model?.provider !== cache.model.provider || context.model?.api !== cache.model.api || context.modelRegistry.getProvider(cache.model.provider) !== cache.provider || !unchanged(context.sessionManager.getBranch(), cache.branchLength, cache.branchHash))) reason = "cache snapshot no longer matches session/model/history";
 		return requestCacheState(cache, reason);
 	};
-	const removeCacheState = pi.events.on("pi-provider-compaction:cache-state", (request) => {
-		if (!isObject(request) || !isObject(request.context) || typeof request.respond !== "function") return;
-		try { request.respond(cacheState(request.context as unknown as ExtensionContext)); } catch { /* Stale requester. */ }
-	});
-	const removeCached = pi.events.on("pi-provider-compaction:compact-cached", (request) => {
-		if (!isObject(request) || !isObject(request.context) || typeof request.respond !== "function" || typeof request.run !== "function" || typeof request.isCurrent !== "function") return;
-		const context = request.context as unknown as ExtensionContext;
-		const run = request.run as () => Promise<boolean>;
-		const authorized = request.isCurrent as () => boolean;
-		const execute = async () => {
-			const state = cacheState(context);
-			if (cachedAttempt || !state.available || state.cycle !== request.cycle || !context.isIdle() || context.hasPendingMessages() || !authorized()) return false;
-			const ticket = lifetime;
-			const attempt: CachedAttempt = {
-				sessionId: context.sessionManager.getSessionId(), cycle: state.cycle,
-				isCurrent: () => {
-					try {
-						return cachedAttempt === attempt && lifetime === ticket &&
-							context.sessionManager.getSessionId() === attempt.sessionId &&
-							!context.hasPendingMessages() && authorized();
-					} catch { return false; }
-				},
-			};
-			cachedAttempt = attempt;
-			try { return await run(); }
-			finally { if (cachedAttempt === attempt) cachedAttempt = undefined; }
-		};
-		request.respond(execute());
-	});
-	pi.on("session_shutdown", () => { removeCacheState(); removeCached(); });
 
 	const observe: ObserveRequest = (model, context, options) => {
 		const owner = ctx;
@@ -273,7 +224,7 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 		const startedAt = Date.now();
 		const sequence = ++requestSequence;
 		const config = configuration();
-		const nativeEnabled = !idleOnly && config.nativeCheckpoints && supportsNativeCompaction(model);
+		const nativeEnabled = config.nativeCheckpoints && supportsNativeCompaction(model);
 		const cachedEnabled = config.cachedSummaries && supportsCachedSummary(model);
 		if (!nativeEnabled) active = undefined;
 		if (!nativeEnabled && !cachedEnabled) {
@@ -320,7 +271,7 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 			if (cachedEnabled) {
 				const cache = evidence.cached;
 				const warming = refresh && cache && cache.authHash === identity.authHash;
-				candidate = warming ? { ...cache!, replay: undefined, startedAt, cycle: randomUUID(), usage: undefined, expiresAt: undefined } : captureCachedRequest({
+				candidate = warming ? { ...cache!, replay: undefined, startedAt, usage: undefined, expiresAt: undefined } : captureCachedRequest({
 					...identity, context, canonical, options: effectiveOptions, startedAt,
 				}, payload);
 				if (!warming) evidence.cached = undefined;
@@ -389,12 +340,10 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 		unregisterCleanup = registerSessionResourceCleanup((disposedId) => {
 			if (disposedId === undefined || disposedId === sessionId) { retire(); usageObservers.dispose(); }
 		});
-		if (idleOnly) return;
 		const latest = latestCompaction(context.sessionManager.getBranch());
 		if (latest?.summary === NATIVE_COMPACTION_SUMMARY) context.ui.notify("Legacy native compaction has no portable summary. Native replay is disabled; recover from earlier history or start a new session.", "warning");
 	};
 	pi.on("session_start", (_event, context) => start(context));
-	if (idleContext) start(idleContext);
 	pi.on("before_agent_start", (_event, context) => { install(context); usageObservers.ready(context); });
 	pi.on("model_select", (_event, context) => { invalidate(); install(context); usageObservers.ready(context); });
 	pi.on("session_tree", () => { invalidate(); });
@@ -405,12 +354,11 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 	pi.on("session_shutdown", () => { if (typeof removeInvalidation === "function") removeInvalidation(); });
 
 	pi.on("session_before_compact", async (event, context) => {
-		if (idleOnly && !cachedAttempt) return;
 		const began = Date.now(), ticket = lifetime;
 		const sessionId = context.sessionManager.getSessionId();
 		fallbackReason = observation?.nativeRejection;
-		const attempt = cachedAttempt;
-		const capture = !attempt && configuration().nativeCheckpoints ? observation?.native : undefined;
+		const capture = configuration().nativeCheckpoints ? observation?.native : undefined;
+		const hasSnapshot = !!observation?.cached;
 		const state = cacheState(context);
 		const cached = state.available ? observation?.cached : undefined;
 		observation = undefined; pending = undefined;
@@ -422,45 +370,35 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 			// that usage in the existing session diagnostic, not a command-only cache.
 			if (usage && ticket === lifetime && ctx) {
 				try {
-					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `${attempt ? "cached-only cancelled" : "cancelled"}: ${reason}`, usage, usageByPath, elapsedMsByPath });
+					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `cancelled: ${reason}`, usage, usageByPath, elapsedMsByPath });
 				} catch { /* A disposed session cannot accept a diagnostic. */ }
 			}
 			return { cancel: true as const };
 		};
-		const reject = (reason: string) => {
-			fallback(reason);
-			return attempt ? cancelled(reason) : undefined;
-		};
-		// The provider may run before the companion's handler. Share its live
-		// ownership/input guard instead of paying for work that a later handler cancels.
-		if (attempt) {
-			if (event.reason !== "manual" || !attempt.isCurrent() || !cached || cached.cycle !== attempt.cycle || attempt.signal && attempt.signal !== event.signal) return reject("cached-only transaction no longer authorized");
-			attempt.signal = event.signal;
-		}
-		if (!context.model) return reject("no active model");
-		if (event.signal.aborted) return reject("compaction aborted");
-		if (!capture && !cached) return reject(fallbackReason ?? (state.cycle ? state.reason : "no eligible snapshot"));
+		if (!context.model) return fallback("no active model");
+		if (event.signal.aborted) return fallback("compaction aborted");
+		if (!capture && !cached) return fallback(fallbackReason ?? (hasSnapshot ? state.reason : "no eligible snapshot"));
 		const branch = context.sessionManager.getBranch();
 		const branchHash = digest(branch);
 		const source = cached ?? capture!;
-		if (context.sessionManager.getSessionId() !== source.sessionId || !equal(branch, event.branchEntries) || !unchanged(branch, source.branchLength, source.branchHash)) return reject("history/session changed since capture");
+		if (context.sessionManager.getSessionId() !== source.sessionId || !equal(branch, event.branchEntries) || !unchanged(branch, source.branchLength, source.branchHash)) return fallback("history/session changed since capture");
 		const sameRoute = () => context.model?.id === source.model.id && context.model?.provider === source.model.provider && context.model?.api === source.model.api &&
 			observer?.isInstalled() === true && context.modelRegistry.getProvider(source.model.provider) === source.provider;
 		// Catalog recomposition or a successor stream can detach our snapshot while
 		// idle. No request has been sent; leave ordinary compaction to Pi.
-		if (!sameRoute()) return reject("provider route changed since capture");
+		if (!sameRoute()) return fallback("provider route changed since capture");
 		const lost = new AbortController();
 		const signal = AbortSignal.any([event.signal, ticket.signal, lost.signal]);
-		const current = () => ticket === lifetime && !signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) &&
+		const current = () => ticket === lifetime && !signal.aborted && supportedRouteOptions(source.model, source.options) &&
 			sameRoute() && unchanged(context.sessionManager.getBranch(), branch.length, branchHash);
 		// Abort transports when ownership changes, not just after a paid response.
-		// Pending input and branch edits have no dedicated cancellation event.
+		// Branch edits have no dedicated cancellation event.
 		const dispatch = async <T>(path: RequestPath, run: (signal: AbortSignal) => Promise<T>) => {
 			let leaf = branch.at(-1)?.id;
 			const watch = setInterval(() => {
 				try {
 					const next = context.sessionManager.getLeafId();
-					if ((attempt && !attempt.isCurrent()) || !sameRoute() || (next !== leaf && !current())) lost.abort();
+					if (!sameRoute() || (next !== leaf && !current())) lost.abort();
 					leaf = next ?? undefined;
 				} catch { lost.abort(); }
 			}, 250);
@@ -473,7 +411,7 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 		};
 		const auth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
 		if (!current()) return cancelled();
-		if (!auth.ok || routeDigest(auth) !== source.authHash) return reject("auth changed since capture");
+		if (!auth.ok || routeDigest(auth) !== source.authHash) return fallback("auth changed since capture");
 		const protocol = capture ? resolveNativeProtocol(context.model) : undefined;
 		let input: ResponseItem[] | undefined;
 		if (capture && protocol && unchanged(branch, capture.branchLength, capture.branchHash) && source.authHash === capture.authHash) {
@@ -497,9 +435,8 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 		}
 		const rejection = [fallbackReason, summaryReason].filter(Boolean).join("; ") || undefined;
 		if (!portable) {
-			if (attempt) return cancelled(summaryReason ?? "warm cache unavailable");
 			// Without native coverage or a dispatched cached attempt, Pi can own fallback.
-			if (!input && !usageByPath.cached) return reject(rejection ?? "native coverage unavailable");
+			if (!input && !usageByPath.cached) return fallback(rejection ?? "native coverage unavailable");
 			try {
 				portable = await dispatch("standard", signal => compact(event.preparation, source.model, auth.apiKey, auth.headers as Record<string, string> | undefined, event.customInstructions, signal, context.thinkingLevel, (model, transcript, options) => {
 					// Pi may throw on a truncated/tool-call reply or a failed second
@@ -578,7 +515,6 @@ function register(pi: ExtensionAPI, idleContext?: ExtensionContext): void {
 		}
 	});
 	pi.on("session_compact", (event, context) => {
-		if (idleOnly) { observation = undefined; return; }
 		const branch = context.sessionManager.getBranch();
 		// Some Pi versions find the event entry by summary text, which can point to
 		// an older compaction. Use the current branch and still verify ownership below.

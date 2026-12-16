@@ -71,13 +71,15 @@ test("Anthropic string content can extend into text blocks without losing the or
 	expect(() => summaryPayload(captured, { messages: [{ role: "user", content: [{ type: "text", text: "changed history" }, { type: "text", text: "summary instruction" }] }] })).toThrow("summary prefix differs");
 });
 test("expiry is a declared best-effort TTL from request start; unknown remains unknown", () => {
-	const request = { model: { id: "m", provider: "p", promptCache: { short: 300 } }, options: { cacheRetention: "short" }, startedAt: Date.now() - 60_000, cycle: "one" } as CachedRequest;
+	const request = { model: { id: "m", provider: "p", promptCache: { short: 300 } }, options: { cacheRetention: "short" }, startedAt: Date.now() - 60_000 } as CachedRequest;
 	const message = { model: "m", provider: "p", stopReason: "stop", usage } as any;
 	finishCachedRequest(request, message);
-	expect(requestCacheState(request)).toMatchObject({ available: true, expiresAt: request.startedAt + 300_000, ttlSource: "model", inputTokens: 100 });
+	expect(request.expiresAt).toBe(request.startedAt + 300_000);
+	expect(requestCacheState(request).available).toBe(true);
 	const unknown = { ...request, model: { ...request.model, promptCache: undefined }, expiresAt: undefined };
 	finishCachedRequest(unknown, message);
-	expect(requestCacheState(unknown)).toMatchObject({ available: true, expiresAt: undefined, ttlSource: undefined });
+	expect(unknown.expiresAt).toBeUndefined();
+	expect(requestCacheState(unknown).available).toBe(true);
 	expect(requestCacheState({ ...request, expiresAt: Date.now() - 1 }).available).toBe(false);
 	expect(requestCacheState({ ...request, usage: { ...usage, cacheRead: 0 } }).available).toBe(false);
 });

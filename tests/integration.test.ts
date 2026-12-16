@@ -943,25 +943,15 @@ describe("cached portable summaries", () => {
 			expect(f.manager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 		} finally { await f.close(); }
 	});
-	test.each([false, true])("incomplete cached output has one accounted fallback, or cancels (cachedOnly=%s)", async (cachedOnly) => {
-		let context: any, bus: any;
-		const f = await fixture({ cached: true, summaryLength: true, cacheTtl: 300, hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); } });
+	test("incomplete cached output has one accounted fallback", async () => {
+		const f = await fixture({ cached: true, summaryLength: true, cacheTtl: 300 });
 		try {
 			await f.session.prompt("A ".repeat(1000)); await f.session.prompt("B ".repeat(100));
 			const before = f.requests.length;
-			if (cachedOnly) {
-				let state: any, promise: Promise<boolean> | undefined;
-				bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } });
-				bus.emit("pi-provider-compaction:compact-cached", { context, cycle: state.cycle, isCurrent: () => true, run: async () => { await f.session.compact(); return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
-				await expect(promise).rejects.toThrow();
-				expect(f.requests).toHaveLength(before + 1);
-				expect(f.manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
-			} else {
-				const result = await f.session.compact();
-				expect(f.requests).toHaveLength(before + 3);
-				expect((result.details as any).providerCompaction.path).toBe("standard + native");
-				expect(result.usage?.cacheRead).toBe(30);
-			}
+			const result = await f.session.compact();
+			expect(f.requests).toHaveLength(before + 3);
+			expect((result.details as any).providerCompaction.path).toBe("standard + native");
+			expect(result.usage?.cacheRead).toBe(30);
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
@@ -1023,151 +1013,55 @@ describe("cached portable summaries", () => {
 		} finally { await f.close(); }
 	});
 	test("a successful one-token warmer refreshes cache evidence and keeps summary coverage", async () => {
-		let context: any, sent: any, bus: any;
+		const realNow = Date.now;
+		let sent: any;
 		const f = await fixture({ cached: true, cacheTtl: 300, builtin: "deepseek", api: "openai-completions", hooks(pi) {
-			bus = pi.events;
 			pi.on("context_with_system", (event) => { sent = normalizeContext({ messages: convertToLlm(event.messages) }); });
-			pi.on("agent_settled", (_event, ctx) => { context = ctx; });
 		} });
-		const query = () => { let state: any; bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } }); return state; };
 		try {
 			await f.session.prompt("A ".repeat(1000)); await f.session.prompt("B ".repeat(100));
-			const before = query();
-			await new Promise((resolve) => setTimeout(resolve, 5));
+			const now = Date.now();
+			Date.now = () => now + 200_000;
 			await f.runtime.streamSimple(f.session.model!, sent, { sessionId: f.manager.getSessionId(), maxTokens: 1, onPayload: () => undefined }).result();
-			const after = query();
-			expect(after.available).toBe(true);
-			expect(after.cycle).not.toBe(before.cycle);
-			expect(after.expiresAt).toBeGreaterThan(before.expiresAt);
+			Date.now = () => now + 400_000;
 			const result = await f.session.compact();
 			expect((result.details as any).providerCompaction.path).toBe("cached");
 			expect(f.errors).toEqual([]);
-		} finally { await f.close(); }
+		} finally { Date.now = realNow; await f.close(); }
 	});
 	test("a late warmer cannot republish evidence consumed by compaction", async () => {
-		let context: any, sent: any, bus: any;
+		let sent: any, cancel = true;
 		let entered!: () => void, release!: () => void;
 		const started = new Promise<void>((resolve) => { entered = resolve; });
 		const released = new Promise<void>((resolve) => { release = resolve; });
 		const f = await fixture({ cached: true, cacheTtl: 300, builtin: "deepseek", api: "openai-completions", hooks(pi) {
-			bus = pi.events;
 			pi.on("context_with_system", (event) => { sent = normalizeContext({ messages: convertToLlm(event.messages) }); });
-			pi.on("agent_settled", (_event, ctx) => { context = ctx; });
+			pi.on("session_before_compact", () => cancel ? { cancel: true } : undefined);
 		}, async beforeReply(body) {
 			if ((body.max_completion_tokens ?? body.max_tokens) === 1) { entered(); await released; }
 		} });
-		const query = () => { let state: any; bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } }); return state; };
 		let warmer: Promise<unknown> | undefined;
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
 			warmer = f.runtime.streamSimple(f.session.model!, sent, { sessionId: f.manager.getSessionId(), maxTokens: 1, onPayload: () => undefined }).result();
 			await started;
-			await f.session.compact();
-			expect(query().available).toBe(false);
+			await expect(f.session.compact()).rejects.toThrow("Compaction cancelled");
+			cancel = false;
 			release();
 			await warmer;
-			expect(query().available).toBe(false);
+			const result = await f.session.compact();
+			expect((result.details as any)?.providerCompaction?.path).not.toBe("cached");
 			expect(f.errors).toEqual([]);
 		} finally { release(); await warmer; await f.close(); }
 	});
 	test("unknown cache lifetime remains unknown but manual cached summarization is available", async () => {
-		let query: (() => any) | undefined;
-		const f = await fixture({ cached: true, hooks(pi) { pi.on("agent_settled", (_event, ctx) => {
-			query = () => { let state: any; pi.events.emit("pi-provider-compaction:cache-state", { context: ctx, respond: (value: any) => { state = value; } }); return state; };
-		}); } });
+		const f = await fixture({ cached: true });
 		try {
 			await f.session.prompt("A ".repeat(1000));
 			await f.session.prompt("B ".repeat(100));
-			expect(query!()).toMatchObject({ available: true, expiresAt: undefined });
 			const result = await f.session.compact();
 			expect((result.details as any).providerCompaction.path).toBe("cached + native");
 		} finally { await f.close(); }
 	});
-	for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_IDLE_COMPACTION_FIXTURE_PATH)(`idle compaction buys one cached summary (scheduler first=${hooksFirst})`, async () => {
-		const f = await fixture({
-			hooks: await loadExternalExtension(process.env.PI_IDLE_COMPACTION_FIXTURE_PATH!), hooksFirst,
-			cacheTtl: 5.2, cost: { input: 20, output: 10, cacheRead: 0.1, cacheWrite: 0 },
-			settings: { idleCompaction: { enabled: true }, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 40 } },
-			beforeReply() {
-				return completion("Portable summary fixture", true, false, 60_000);
-			},
-		});
-		try {
-			await f.session.prompt("A ".repeat(1000));
-			await f.session.prompt("B ".repeat(100));
-			const deadline = Date.now() + 3000;
-			while (!f.manager.getBranch().some(entry => entry.type === "compaction") && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
-			expect(f.manager.getBranch().filter(entry => entry.type === "compaction")).toMatchObject([
-				{ details: { providerCompaction: { path: "cached" } } },
-			]);
-			expect(f.requests).toHaveLength(3);
-			expect(f.errors).toEqual([]);
-		} finally { await f.close(); }
-	});
-
-	test("cached-only requires the current cycle and returns only portable output even without a TTL", async () => {
-		let context: any, bus: any;
-		const f = await fixture({ cached: true, hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); } });
-		try {
-			await f.session.prompt("A ".repeat(1000));
-			await f.session.prompt("B ".repeat(100));
-			let state: any; bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } });
-			let promise: Promise<boolean> | undefined, invoked = false;
-			bus.emit("pi-provider-compaction:compact-cached", { context, cycle: "stale", isCurrent: () => true, run: async () => { invoked = true; return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
-			expect(await promise).toBe(false); expect(invoked).toBe(false);
-			const before = f.requests.length;
-			bus.emit("pi-provider-compaction:compact-cached", { context, cycle: state.cycle, isCurrent: () => true, run: async () => { await f.session.compact(); return true; }, respond: (value: Promise<boolean>) => { promise = value; } });
-			expect(await promise).toBe(true);
-			expect(f.requests).toHaveLength(before + 1);
-			expect(f.manager.getBranch().find((entry) => entry.type === "compaction")).toMatchObject({
-				details: { providerCompaction: { path: "cached" } },
-			});
-			expect(f.errors).toEqual([]);
-		} finally { await f.close(); }
-	});
-});
-
-for (const phase of ["before", "during", "invalidated", "revoked", "in-flight revocation"] as const) test(`cached-only cancels without fallback: ${phase}`, async () => {
-	let context: any, bus: any, authorized = true, aborted = false;
-	const f = await fixture({
-		cached: true,
-		hooks(pi) { bus = pi.events; pi.on("agent_settled", (_event, ctx) => { context = ctx; }); },
-		firstHooks(pi) { pi.on("session_before_compact", async () => {
-			if (phase === "before") await f.session.followUp("New user work");
-			if (phase === "invalidated") pi.events.emit("pi-provider-compaction:invalidate", {});
-			if (phase === "revoked") authorized = false;
-		}); },
-		async beforeReply(body, signal) {
-			if (!JSON.stringify(body).includes("Write a portable context checkpoint")) return;
-			if (phase === "during") await f.session.followUp("New user work");
-			if (phase === "in-flight revocation") {
-				authorized = false;
-				await new Promise<void>(resolve => {
-					const timeout = setTimeout(resolve, 1500);
-					signal?.addEventListener("abort", () => { clearTimeout(timeout); aborted = true; resolve(); }, { once: true });
-				});
-			}
-		},
-	});
-	try {
-		await f.session.prompt("A ".repeat(1000));
-		await f.session.prompt("B ".repeat(100));
-		const before = f.requests.length;
-		let state: any, promise: Promise<boolean> | undefined;
-		bus.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } });
-		bus.emit("pi-provider-compaction:compact-cached", {
-			context, cycle: state.cycle, isCurrent: () => authorized,
-			run: async () => { await f.session.compact(); return true; },
-			respond: (value: Promise<boolean>) => { promise = value; },
-		});
-		await expect(promise).rejects.toThrow();
-		expect(f.requests).toHaveLength(before + (phase === "during" || phase === "in-flight revocation" ? 1 : 0));
-		if (phase === "in-flight revocation") expect(aborted).toBe(true);
-		if (phase === "during") expect(f.manager.getBranch().reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic")).toMatchObject({
-			data: { status: "cached-only cancelled: compaction ownership or input changed", usage: { cacheRead: 15 }, usageByPath: { cached: { cacheRead: 15 } } },
-		});
-		expect(f.manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
-		expect(f.errors).toEqual([]);
-	} finally { await f.close(); }
 });
