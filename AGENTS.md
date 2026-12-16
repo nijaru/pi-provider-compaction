@@ -5,7 +5,7 @@ Experimental cached and provider-native compaction; the minimum runtime remains 
 ## Product boundaries
 
 - Select native protocols from the active API; do not add a provider mode selector or probe paid alternatives.
-- `pi-compactor` owns ordinary timing and continuation. Its explicit generic-model selection takes precedence.
+- `pi-compactor` owns ordinary timing and continuation.
 - Commit a meaningful portable summary and validated native state together. If native acquisition fails after portable generation, return that portable result without another summary request.
 - `pi-fast-mode` owns `/fast`; `pi-usage` owns account reporting.
 
@@ -30,6 +30,6 @@ Experimental cached and provider-native compaction; the minimum runtime remains 
 
 ## Development
 
-Use Bun/TypeScript. Development dependencies pin the tested Pi host, not the minimum runtime floor. `index.ts` owns lifecycle and compaction; `provider.ts` owns capture-hook installation; `replay.ts` owns exact mapping and substitution; `protocol.ts` owns transport/validation; `policy.ts` mirrors generic-model precedence; `cached-summary.ts` owns cache evidence, summary validation and visible file-history carry-forward.
+Use Bun/TypeScript. Development dependencies pin the tested Pi host, not the minimum runtime floor. `index.ts` owns lifecycle and compaction; `provider.ts` owns capture-hook installation; `replay.ts` owns exact mapping and substitution; `protocol.ts` owns transport/validation; `cached-summary.ts` owns cache evidence, summary validation and visible file-history carry-forward.
 
 Run `bun run check`, `bun run build`, and `git diff --check`. `check` rebuilds ignored `dist/index.ts` before testing the artifact against the host serializer. The manifest loads that artifact, so rebuild after source or dependency changes before local Pi testing. Exercise real Pi runner/adapters with fake transports. Report authenticated backend tests separately; fixtures alone do not establish production readiness.

@@ -2,7 +2,6 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { normalizeContext, registerSessionResourceCleanup, type Model, type ProviderHeaders, type ProviderStreamOptions, type SimpleStreamOptions, type TranscriptContext, type Usage } from "@earendil-works/pi-ai";
 import { compact, convertToLlm, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { compactionModelReason, resolveCompactionModelPolicy } from "./policy";
 import { cacheConfig, cachedSummary, captureCachedRequest, finishCachedRequest, requestCacheState, sameCachedPrompt, supportsCachedSummary, withFileTracking, type CachedRequest, type RequestIdentity } from "./cached-summary";
 import { bindUsageHeaders, installObserver, type InstalledObserver, type ObserveRequest } from "./provider";
 import { serveUsageObservers } from "./usage-observer";
@@ -199,7 +198,6 @@ export default function (pi: ExtensionAPI): void {
 		// between auxiliary calls that have no before_agent_start boundary.
 		usageObservers.ready(context);
 	});
-	const genericReason = (context: ExtensionContext) => compactionModelReason(resolveCompactionModelPolicy(pi, context));
 	const route = (model: Model<any>, options: ProviderStreamOptions | SimpleStreamOptions) => routeDigest({ model, apiKey: options.apiKey, headers: options.headers, env: options.env });
 	const unchanged = (branch: readonly SessionEntry[], length: number, hash: string) => branch.length >= length && digest(branch.slice(0, length)) === hash && !branch.slice(length).some((entry) => entry.type === "context_edit");
 
@@ -207,7 +205,6 @@ export default function (pi: ExtensionAPI): void {
 		const cache = observation?.cached;
 		let reason: string | undefined;
 		if (!configuration().cachedSummaries) reason = "cached summaries disabled";
-		else reason = genericReason(context);
 		if (!reason && cache && !observer?.isInstalled()) reason = "request observer no longer owned";
 		else if (!reason && cache && (cache.sessionId !== context.sessionManager.getSessionId() || context.model?.id !== cache.model.id || context.model?.provider !== cache.model.provider || context.model?.api !== cache.model.api || context.modelRegistry.getProvider(cache.model.provider) !== cache.provider || !unchanged(context.sessionManager.getBranch(), cache.branchLength, cache.branchHash))) reason = "cache snapshot no longer matches session/model/history";
 		return requestCacheState(cache, reason);
@@ -257,7 +254,7 @@ export default function (pi: ExtensionAPI): void {
 		if (options.sessionId !== manager.getSessionId()) return;
 		if (compactionRequest) return;
 		if (!supportsNativeCompaction(model) && !supportsCachedSummary(model)) return;
-		if (!options.onPayload || genericReason(owner)) return;
+		if (!options.onPayload) return;
 		// The Azure adapter also accepts API-specific overrides and process-env
 		// fallbacks. Those must not silently select a route absent from our evidence.
 		if (!supportedRouteOptions(model, options)) return;
@@ -301,7 +298,7 @@ export default function (pi: ExtensionAPI): void {
 			// THIS request, not a newly rotated account. Header/env rewrites without an
 			// exact auth correspondence are deliberately ineligible.
 			const normalizedHeaders = (headers: ProviderHeaders | undefined) => Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]).sort(([a], [b]) => String(a).localeCompare(String(b)));
-			if (!auth.ok || genericReason(owner) || auth.apiKey !== options.apiKey || (auth.baseUrl ?? model.baseUrl) !== model.baseUrl || !equal(normalizedHeaders(auth.headers), normalizedHeaders(options.headers)) || !equal(auth.env ?? {}, options.env ?? {})) {
+			if (!auth.ok || auth.apiKey !== options.apiKey || (auth.baseUrl ?? model.baseUrl) !== model.baseUrl || !equal(normalizedHeaders(auth.headers), normalizedHeaders(options.headers)) || !equal(auth.env ?? {}, options.env ?? {})) {
 				if (!refresh) { active = undefined; evidence.cached = undefined; }
 				return payload;
 			}
@@ -426,8 +423,6 @@ export default function (pi: ExtensionAPI): void {
 			attempt.signal = event.signal;
 		}
 		if (!context.model) return reject("no active model");
-		const selection = genericReason(context);
-		if (selection) return reject(selection);
 		if (event.signal.aborted) return reject("compaction aborted");
 		if (!capture && !cached) return reject(fallbackReason ?? (state.cycle ? state.reason : "no eligible snapshot"));
 		const branch = context.sessionManager.getBranch();
@@ -441,7 +436,7 @@ export default function (pi: ExtensionAPI): void {
 		if (!sameRoute()) return reject("provider route changed since capture");
 		const lost = new AbortController();
 		const signal = AbortSignal.any([event.signal, ticket.signal, lost.signal]);
-		const current = () => ticket === lifetime && !signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) && !genericReason(context) &&
+		const current = () => ticket === lifetime && !signal.aborted && (!attempt || attempt.isCurrent()) && supportedRouteOptions(source.model, source.options) &&
 			sameRoute() && unchanged(context.sessionManager.getBranch(), branch.length, branchHash);
 		// Abort transports when ownership changes, not just after a paid response.
 		// Pending input and branch edits have no dedicated cancellation event.

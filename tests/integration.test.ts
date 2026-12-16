@@ -40,7 +40,7 @@ async function loadExternalExtension(path: string): Promise<(pi: ExtensionAPI, o
 	return (await import(`data:text/javascript;base64,${Buffer.from(await built.outputs[0]!.text()).toString("base64")}`)).default;
 }
 
-async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; flagValues?: Map<string, string | boolean>; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; fastLast?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any, signal?: AbortSignal | null) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
+async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; fastLast?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any, signal?: AbortSignal | null) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
 	const directory = await mkdtemp(join(tmpdir(), "provider-compaction-fixture-"));
 	const requests: { url: string; body: any; headers: Headers }[] = [];
 	const authControl: { key: string; beforeResolve?: () => void; beforeNative?: () => void } = { key: "fixture" };
@@ -92,7 +92,7 @@ async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst
 	options.seed?.(manager, model);
 	const hooks = options.hooks ? [options.hooks] : [];
 	const services = await createAgentSessionServices({
-		cwd: directory, agentDir: directory, settingsManager: settings, modelRuntime: runtime, extensionFlagValues: options.flagValues,
+		cwd: directory, agentDir: directory, settingsManager: settings, modelRuntime: runtime,
 		resourceLoaderOptions: {
 			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: "Fixture policy",
 			extensionFactories: [...(options.firstHooks ? [options.firstHooks] : []), ...(options.fastFactory && !options.fastLast ? [options.fastFactory] : []), ...(options.hooksFirst ? hooks : []), extension, ...(options.fastFactory && options.fastLast ? [options.fastFactory] : []), ...(!options.hooksFirst ? hooks : [])],
@@ -135,59 +135,6 @@ describe("Pi runner + real Responses adapter", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
-	test.each([false, true])("SDK-scoped generic policy suppresses native requests in either extension order (companion first=%s)", async (hooksFirst) => {
-		let genericCompactions = 0;
-		const f = await fixture({
-			hooksFirst, flagValues: new Map([["compaction-model", "fixture/summary"]]),
-			hooks(pi) {
-				pi.registerFlag("compaction-model", { description: "Fixture generic model", type: "string" });
-				pi.events.on("pi-compactor:resolve-model-policy", (request: any) => {
-					request.respond(pi.getFlag("compaction-model") === "fixture/summary");
-				});
-				pi.on("session_before_compact", (event) => {
-					expect(pi.getFlag("compaction-model")).toBe("fixture/summary");
-					genericCompactions++;
-					return { compaction: { summary: "Selected generic model", firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
-				});
-			},
-		});
-		try {
-			await f.session.prompt("A ".repeat(1000));
-			await f.session.prompt("B ".repeat(100));
-			const requestsBefore = f.requests.length;
-			const result = await f.session.compact();
-			expect(result.summary).toBe("Selected generic model");
-			expect(genericCompactions).toBe(1);
-			expect(f.requests).toHaveLength(requestsBefore);
-			expect(result.details).toBeUndefined();
-		} finally { await f.close(); }
-	});
-
-	test("standalone policy suppression identifies its source without exposing selectors", async () => {
-		const previous = process.env.PI_COMPACTOR_AGENT_DIR;
-		let query: (() => any) | undefined;
-		const f = await fixture({ hooks(pi) { pi.on("agent_settled", (_event, context) => {
-			query = () => { let state: any; pi.events.emit("pi-provider-compaction:cache-state", { context, respond: (value: any) => { state = value; } }); return state; };
-		}); } });
-		try {
-			process.env.PI_COMPACTOR_AGENT_DIR = f.manager.getCwd();
-			await writeFile(join(f.manager.getCwd(), "compaction-policy.json"), JSON.stringify({ models: ["PRIVATE_SELECTOR"] }));
-			await f.session.prompt("A ".repeat(1000));
-			await f.session.prompt("B ".repeat(100));
-			const reason = "explicit compaction model takes precedence (agent compaction-policy.json)";
-			expect(query!()).toMatchObject({ available: false, reason });
-			await f.session.compact();
-			const diagnostics = f.manager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === "pi-provider-compaction:diagnostic");
-			expect(diagnostics.at(-1)).toMatchObject({ data: { status: `portable: ${reason}` } });
-			expect(JSON.stringify(diagnostics)).not.toContain("PRIVATE_SELECTOR");
-			expect(f.requests.some((request) => request.url.endsWith("/compact"))).toBe(false);
-			expect(f.errors).toEqual([]);
-		} finally {
-			if (previous === undefined) delete process.env.PI_COMPACTOR_AGENT_DIR;
-			else process.env.PI_COMPACTOR_AGENT_DIR = previous;
-			await f.close();
-		}
-	});
 	test.each([false, true])("bare SDK disposal retires the observer before another session uses the runtime (legacy=%s)", async (legacy) => {
 		const f = await fixture({ legacy });
 		try {
@@ -212,24 +159,6 @@ describe("Pi runner + real Responses adapter", () => {
 			expect(f.errors).toEqual([]);
 		} finally { await f.close(); }
 	});
-	for (const hooksFirst of [false, true]) test.skipIf(!process.env.PI_COMPACTOR_FIXTURE_PATH)(`pi-compactor SDK flag prevents duplicate native work (companion first=${hooksFirst})`, async () => {
-		const f = await fixture({
-			hooks: await loadExternalExtension(process.env.PI_COMPACTOR_FIXTURE_PATH!), hooksFirst,
-			flagValues: new Map([["compaction-model", "fixture/fixture"]]),
-		});
-		try {
-			await f.session.prompt("A ".repeat(1000));
-			await f.session.prompt("B ".repeat(100));
-			const requestsBefore = f.requests.length;
-			const result = await f.session.compact();
-			expect(result.summary).toBe("Portable summary fixture");
-			expect(f.requests).toHaveLength(requestsBefore + 1);
-			expect(f.requests.some((request) => new URL(request.url).pathname.endsWith("/compact"))).toBe(false);
-			expect((result.details as any)?.type).not.toBe("pi-provider-compaction/openai-responses");
-			expect(f.errors).toEqual([]);
-		} finally { await f.close(); }
-	});
-
 	test("an explicitly released observer is reinstalled before the next request", async () => {
 		const f = await fixture({ legacy: true });
 		try {
