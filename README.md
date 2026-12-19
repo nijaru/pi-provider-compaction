@@ -1,12 +1,14 @@
 # pi-provider-compaction
 
-Experimental cache-aware compaction for [Pi](https://github.com/earendil-works/pi), with portable summaries and optional provider-native checkpoints. Minimum runtime: Pi 0.87.0. Development checks target Pi 1.10.0.
+When Pi compacts a conversation, this extension tries to reuse the provider’s prompt cache to write a summary you can take to another model. On supported OpenAI routes, it can also save a native checkpoint for the next request.
 
-**Experimental; qualified backend probes are not production validation.** Real runner/adapter fixtures and live DeepSeek, MiMo and Codex probes pass, with the preservation and cache-hit qualifications below. Broader backend and deployment validation remains incomplete.
+**Experimental.** Cache hits aren’t guaranteed. A native checkpoint requires a second request that may incur additional charges. See [Safety and persistence](#safety-and-persistence) before using request-time redaction.
 
-[pi-compactor](https://github.com/nijaru/pi-compactor) owns ordinary compaction timing and continuation. This extension owns cached summary generation, native request capture, prefix coverage, persistence and replay. It does not change `/fast` or account reporting.
+This extension changes how Pi summarizes a conversation, not when. To let the agent choose when to compact and resume work, install [pi-compactor](https://github.com/nijaru/pi-compactor) separately.
 
 ## Install
+
+Requires Pi 0.87.0 or later. On versions with `getSettings`, cached summaries are on and native checkpoints are off by default. Older versions use native compaction instead. See [settings](#cached-portable-summaries).
 
 ```sh
 pi install npm:@nijaru/pi-provider-compaction
