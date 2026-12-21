@@ -927,14 +927,17 @@ describe("cached portable summaries", () => {
 			expect((result.details as any).readFiles).toEqual(["fixture.txt"]);
 		} finally { await f.close(); }
 	});
-	for (const hooksFirst of [true, false]) test.skipIf(!process.env.PI_COMPACTOR_FIXTURE_PATH)(`failed summary resumes the compact tool once (compactor first=${hooksFirst})`, async () => {
+	for (const threshold of [true, false]) for (const hooksFirst of [true, false]) test.skipIf(!process.env.PI_COMPACTOR_FIXTURE_PATH)(`failed summary resumes the compact tool once (threshold=${threshold}, compactor first=${hooksFirst})`, async () => {
 		const hooks = await loadExternalExtension(process.env.PI_COMPACTOR_FIXTURE_PATH!);
 		let call = false;
-		const f = await fixture({ extensionTools: true, hooks, hooksFirst, beforeReply(body) {
+		const reasons: string[] = [];
+		const f = await fixture({ extensionTools: true, hooks, hooksFirst, firstHooks(pi) {
+			pi.on("session_before_compact", event => { reasons.push(event.reason); });
+		}, beforeReply(body) {
 			if (call) {
 				call = false;
 				const item = { type: "function_call", id: "fc_fixture", call_id: "call_fixture", name: "compact", arguments: "{}" };
-				const response = { id: "resp_call", status: "completed", output: [item], usage };
+				const response = { id: "resp_call", status: "completed", output: [item], usage: threshold ? { ...usage, input_tokens: 99500, total_tokens: 99504 } : usage };
 				const events = [
 					{ type: "response.created", response: { ...response, status: "in_progress", output: [] } },
 					{ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
@@ -948,6 +951,7 @@ describe("cached portable summaries", () => {
 		} });
 		try {
 			await f.session.prompt("A ".repeat(1000));
+			if (threshold) f.session.settingsManager.setCompactionEnabled(true);
 			call = true;
 			const before = f.requests.length;
 			await f.session.prompt("B ".repeat(100));
@@ -956,6 +960,7 @@ describe("cached portable summaries", () => {
 				{ content: expect.stringContaining("Compaction failed") },
 			]);
 			expect(f.manager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+			expect(reasons).toEqual(threshold ? ["threshold", "threshold"] : ["manual"]);
 			expect(f.requests).toHaveLength(before + 3); // tool, standard, continuation
 		} finally { await f.close(); }
 	});
