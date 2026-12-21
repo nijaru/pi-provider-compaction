@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { normalizeContext, registerSessionResourceCleanup, type Model, type ProviderHeaders, type ProviderStreamOptions, type SimpleStreamOptions, type TranscriptContext, type Usage } from "@earendil-works/pi-ai";
-import { compact, convertToLlm, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { compact, convertToLlm, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { cacheConfig, cachedSummary, captureCachedRequest, finishCachedRequest, requestCacheState, sameCachedPrompt, supportsCachedSummary, withFileTracking, type CachedRequest, type RequestIdentity } from "./cached-summary";
 import { bindUsageHeaders, installObserver, type InstalledObserver, type ObserveRequest } from "./provider";
 import { serveUsageObservers } from "./usage-observer";
@@ -353,40 +353,14 @@ export default function (pi: ExtensionAPI): void {
 	const removeInvalidation = pi.events.on("pi-provider-compaction:invalidate", invalidate);
 	pi.on("session_shutdown", () => { if (typeof removeInvalidation === "function") removeInvalidation(); });
 
-	pi.on("session_before_compact", async (event, context) => {
+	// One attempt owns the branch snapshot, transport lifetime and accounting
+	// across cached, standard and native requests. Only success carries a bill
+	// into a checkpoint; a veto records usage without committing a summary.
+	function beginAttempt(event: SessionBeforeCompactEvent, context: ExtensionContext, source: CachedRequest | Captured, branch: readonly SessionEntry[]) {
 		const began = Date.now(), ticket = lifetime;
-		const sessionId = context.sessionManager.getSessionId();
-		fallbackReason = observation?.nativeRejection;
-		const capture = configuration().nativeCheckpoints ? observation?.native : undefined;
-		const hasSnapshot = !!observation?.cached;
-		const state = cacheState(context);
-		const cached = state.available ? observation?.cached : undefined;
-		observation = undefined; pending = undefined;
-		const usageByPath: Partial<Record<RequestPath, Usage>> = {};
-		const elapsedMsByPath: Partial<Record<RequestPath, number>> = {};
-		const cancelled = (reason = "compaction ownership or input changed") => {
-			const usage = combineUsage(combineUsage(usageByPath.cached, usageByPath.standard), usageByPath.native);
-			// A cancelled attempt has no checkpoint to carry its known bill. Retain
-			// that usage in the existing session diagnostic, not a command-only cache.
-			if (usage && ticket === lifetime && ctx) {
-				try {
-					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `cancelled: ${reason}`, usage, usageByPath, elapsedMsByPath });
-				} catch { /* A disposed session cannot accept a diagnostic. */ }
-			}
-			return { cancel: true as const };
-		};
-		if (!context.model) return fallback("no active model");
-		if (event.signal.aborted) return fallback("compaction aborted");
-		if (!capture && !cached) return fallback(fallbackReason ?? (hasSnapshot ? state.reason : "no eligible snapshot"));
-		const branch = context.sessionManager.getBranch();
-		const branchHash = digest(branch);
-		const source = cached ?? capture!;
-		if (context.sessionManager.getSessionId() !== source.sessionId || !equal(branch, event.branchEntries) || !unchanged(branch, source.branchLength, source.branchHash)) return fallback("history/session changed since capture");
+		const sessionId = source.sessionId, branchHash = digest(branch);
 		const sameRoute = () => context.model?.id === source.model.id && context.model?.provider === source.model.provider && context.model?.api === source.model.api &&
 			observer?.isInstalled() === true && context.modelRegistry.getProvider(source.model.provider) === source.provider;
-		// Catalog recomposition or a successor stream can detach our snapshot while
-		// idle. No request has been sent; leave ordinary compaction to Pi.
-		if (!sameRoute()) return fallback("provider route changed since capture");
 		const lost = new AbortController();
 		const signal = AbortSignal.any([event.signal, ticket.signal, lost.signal]);
 		const current = () => ticket === lifetime && !signal.aborted && supportedRouteOptions(source.model, source.options) &&
@@ -409,6 +383,52 @@ export default function (pi: ExtensionAPI): void {
 				elapsedMsByPath[path] = Math.round(performance.now() - started);
 			}
 		};
+		const usageByPath: Partial<Record<RequestPath, Usage>> = {};
+		const elapsedMsByPath: Partial<Record<RequestPath, number>> = {};
+		const cancelled = (kind: "invalidated" | "failed" = "invalidated") => {
+			const reason = kind === "failed" ? "portable summary generation failed" : "compaction ownership or input changed";
+			const usage = combineUsage(combineUsage(usageByPath.cached, usageByPath.standard), usageByPath.native);
+			// A cancelled attempt has no checkpoint to carry its known bill. Retain
+			// that usage in the existing session diagnostic, not a command-only cache.
+			if (usage && ticket === lifetime && ctx) {
+				try {
+					if (ctx.sessionManager.getSessionId() === sessionId) pi.appendEntry("pi-provider-compaction:diagnostic", { status: `cancelled: ${reason}`, usage, usageByPath, elapsedMsByPath });
+				} catch { /* A disposed session cannot accept a diagnostic. */ }
+			}
+			// Pi treats every veto as an abort. Only a failed generation on a
+			// still-owned request permits recovery without another paid attempt.
+			if (kind === "failed" && !event.signal.aborted && ticket === lifetime) {
+				pi.events.emit("pi-provider-compaction:summary-failed", {
+					sessionId, reason: event.reason, willRetry: event.willRetry, signal: event.signal,
+				});
+			}
+			return { cancel: true as const };
+		};
+		const outcome = (path: string, result: Awaited<ReturnType<typeof compact>>, reason?: string) => {
+			lastOutcome = { path, elapsedMs: Date.now() - began, elapsedMsByPath, usage: result.usage, reason };
+			result.details = { ...(isObject(result.details) ? result.details : {}), providerCompaction: lastOutcome };
+			return { compaction: result };
+		};
+		return { branchHash, sameRoute, current, dispatch, usageByPath, cancelled, outcome };
+	}
+
+	pi.on("session_before_compact", async (event, context) => {
+		fallbackReason = observation?.nativeRejection;
+		const capture = configuration().nativeCheckpoints ? observation?.native : undefined;
+		const hasSnapshot = !!observation?.cached;
+		const state = cacheState(context);
+		const cached = state.available ? observation?.cached : undefined;
+		observation = undefined; pending = undefined;
+		if (!context.model) return fallback("no active model");
+		if (event.signal.aborted) return fallback("compaction aborted");
+		if (!capture && !cached) return fallback(fallbackReason ?? (hasSnapshot ? state.reason : "no eligible snapshot"));
+		const branch = context.sessionManager.getBranch();
+		const source = cached ?? capture!;
+		if (context.sessionManager.getSessionId() !== source.sessionId || !equal(branch, event.branchEntries) || !unchanged(branch, source.branchLength, source.branchHash)) return fallback("history/session changed since capture");
+		const { branchHash, sameRoute, current, dispatch, usageByPath, cancelled, outcome } = beginAttempt(event, context, source, branch);
+		// Catalog recomposition or a successor stream can detach our snapshot while
+		// idle. No request has been sent; leave ordinary compaction to Pi.
+		if (!sameRoute()) return fallback("provider route changed since capture");
 		const auth = await context.modelRegistry.getApiKeyAndHeaders(context.model);
 		if (!current()) return cancelled();
 		if (!auth.ok || routeDigest(auth) !== source.authHash) return fallback("auth changed since capture");
@@ -454,15 +474,11 @@ export default function (pi: ExtensionAPI): void {
 				if (!current()) return cancelled();
 				// Returning undefined here would ask Pi to retry a standard summary
 				// that we already attempted, and would lose the known cached bill.
-				return cancelled("portable summary generation failed");
+				return cancelled("failed");
 			}
 		}
-		if (!current() || !portable.summary.trim() || portable.summary === NATIVE_COMPACTION_SUMMARY) return cancelled();
-		const outcome = (path: string, result: typeof portable, reason?: string) => {
-			lastOutcome = { path, elapsedMs: Date.now() - began, elapsedMsByPath, usage: result!.usage, reason };
-			result!.details = { ...(isObject(result!.details) ? result!.details : {}), providerCompaction: lastOutcome };
-			return { compaction: result! };
-		};
+		if (!current()) return cancelled();
+		if (!portable.summary.trim() || portable.summary === NATIVE_COMPACTION_SUMMARY) return cancelled("failed");
 		if (!capture || !protocol || !input) {
 			return outcome(summaryPath, portable, rejection);
 		}

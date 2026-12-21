@@ -99,6 +99,8 @@ These records describe attempts made while the extension was loaded; they cannot
 
 ## Local development
 
+Set `PI_COMPACTOR_FIXTURE_PATH` to the absolute path of a local `pi-compactor/index.ts` when running the checks to test both extension orders. If portable generation fails, the provider vetoes a duplicate summary request and signals `pi-provider-compaction:summary-failed` so the compact tool can continue with existing context. Cancellation and invalidated attempts do not send that signal.
+
 ```bash
 bun install
 bun run check

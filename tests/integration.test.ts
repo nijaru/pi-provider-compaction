@@ -40,7 +40,7 @@ async function loadExternalExtension(path: string): Promise<(pi: ExtensionAPI, o
 	return (await import(`data:text/javascript;base64,${Buffer.from(await built.outputs[0]!.text()).toString("base64")}`)).default;
 }
 
-async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; fastLast?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any, signal?: AbortSignal | null) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
+async function fixture(options: { extensionTools?: boolean; hooks?: (pi: ExtensionAPI) => void; hooksFirst?: boolean; firstHooks?: (pi: ExtensionAPI) => void; nativeFailure?: boolean; invalidNative?: boolean; mixedApis?: boolean; api?: string; thinking?: boolean; fastFactory?: (pi: ExtensionAPI) => void; legacy?: boolean; fastLast?: boolean; cached?: boolean; cacheTtl?: number; settings?: Record<string, unknown>; beforeReply?: (body: any, signal?: AbortSignal | null) => void | Response | Promise<void | Response>; builtin?: string; summaryLength?: boolean; minimumSummaryTokens?: number; cost?: Model<any>["cost"]; seed?: (manager: SessionManager, model: Model<any>) => void } = {}) {
 	const directory = await mkdtemp(join(tmpdir(), "provider-compaction-fixture-"));
 	const requests: { url: string; body: any; headers: Headers }[] = [];
 	const authControl: { key: string; beforeResolve?: () => void; beforeNative?: () => void } = { key: "fixture" };
@@ -98,7 +98,7 @@ async function fixture(options: { hooks?: (pi: ExtensionAPI) => void; hooksFirst
 			extensionFactories: [...(options.firstHooks ? [options.firstHooks] : []), ...(options.fastFactory && !options.fastLast ? [options.fastFactory] : []), ...(options.hooksFirst ? hooks : []), extension, ...(options.fastFactory && options.fastLast ? [options.fastFactory] : []), ...(!options.hooksFirst ? hooks : [])],
 		},
 	});
-	const { session } = await createAgentSessionFromServices({ services, model, thinkingLevel: options.thinking ? "low" : undefined, sessionManager: manager, tools: [] });
+	const { session } = await createAgentSessionFromServices({ services, model, thinkingLevel: options.thinking ? "low" : undefined, sessionManager: manager, ...(options.extensionTools ? { noTools: "builtin" as const } : { tools: [] }) });
 	const errors: unknown[] = [];
 	await session.bindExtensions({ onError: (error) => errors.push(error) });
 	return { session, manager, requests, errors, runtime, provider, legacyStream, authControl, async close() { session.dispose(); await rm(directory, { recursive: true, force: true }); } };
@@ -925,6 +925,38 @@ describe("cached portable summaries", () => {
 			expect((result.details as any).providerCompaction.path).toBe("cached");
 			expect(JSON.stringify(f.requests.at(-1)!.body)).toContain(marker);
 			expect((result.details as any).readFiles).toEqual(["fixture.txt"]);
+		} finally { await f.close(); }
+	});
+	for (const hooksFirst of [true, false]) test.skipIf(!process.env.PI_COMPACTOR_FIXTURE_PATH)(`failed summary resumes the compact tool once (compactor first=${hooksFirst})`, async () => {
+		const hooks = await loadExternalExtension(process.env.PI_COMPACTOR_FIXTURE_PATH!);
+		let call = false;
+		const f = await fixture({ extensionTools: true, hooks, hooksFirst, beforeReply(body) {
+			if (call) {
+				call = false;
+				const item = { type: "function_call", id: "fc_fixture", call_id: "call_fixture", name: "compact", arguments: "{}" };
+				const response = { id: "resp_call", status: "completed", output: [item], usage };
+				const events = [
+					{ type: "response.created", response: { ...response, status: "in_progress", output: [] } },
+					{ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+					{ type: "response.function_call_arguments.delta", output_index: 0, delta: "{}" },
+					{ type: "response.output_item.done", output_index: 0, item },
+					{ type: "response.completed", response },
+				];
+				return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+			}
+			if (JSON.stringify(body).includes("<conversation>")) return completion("Partial", true, true);
+		} });
+		try {
+			await f.session.prompt("A ".repeat(1000));
+			call = true;
+			const before = f.requests.length;
+			await f.session.prompt("B ".repeat(100));
+			expect(f.errors).toEqual([]);
+			expect(f.session.messages.filter(message => message.role === "custom" && message.customType === "pi-compactor-resume")).toMatchObject([
+				{ content: expect.stringContaining("Compaction failed") },
+			]);
+			expect(f.manager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+			expect(f.requests).toHaveLength(before + 3); // tool, standard, continuation
 		} finally { await f.close(); }
 	});
 	test("file lists alone cannot become a cached or standard checkpoint", async () => {
